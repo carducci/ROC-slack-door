@@ -53,7 +53,24 @@ pub trait SlackTransport {
 
     /// The messages of the thread that opens at `root`: the opening message first, then the
     /// replies, in the order Slack holds them.
-    fn replies(&mut self, channel: &str, root: &str) -> Result<Vec<Message>, TransportError>;
+    /// With `oldest`, the opening message is still first and only the replies after that
+    /// timestamp follow it.
+    fn replies(
+        &mut self,
+        channel: &str,
+        root: &str,
+        oldest: Option<&str>,
+    ) -> Result<Vec<Message>, TransportError>;
+
+    /// One page of the channel's top-level messages posted after `oldest`, newest first as
+    /// Slack answers, and the cursor of the next page when there is one. Pass the cursor back
+    /// to read on, with the same `oldest`.
+    fn history(
+        &mut self,
+        channel: &str,
+        oldest: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError>;
 
     /// The bytes of a file at its private URL, read with the bot token, and never more than
     /// `max` of them: a longer file comes back cut at `max`, so a caller that asks for one byte
@@ -85,6 +102,20 @@ pub struct Message {
     /// Whether the author is the door's own bot.
     pub bot: bool,
     pub text: String,
+}
+
+/// A message as the channel's history lists it. `thread_ts` is set on a message in a thread
+/// (on the opening message it is its own `ts`); `latest_reply` on an opening message that has
+/// replies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryMessage {
+    pub ts: String,
+    pub user: String,
+    pub thread_ts: Option<String>,
+    pub latest_reply: Option<String>,
+    pub subtype: Option<String>,
+    pub text: String,
+    pub files: Vec<SlackFile>,
 }
 
 /// A file attached to a message, as Slack's event describes it. `size` is what Slack reports,
@@ -370,6 +401,17 @@ struct Stored {
     channel: String,
     thread: Option<String>,
     message: Message,
+    subtype: Option<String>,
+    files: Vec<SlackFile>,
+}
+
+/// How many messages a page of the fake's history holds, unless the test sets it.
+const FAKE_PAGE: usize = 100;
+
+/// A timestamp as numbers, so `9.5` sorts before `10.5`.
+fn ts_key(ts: &str) -> (u64, u64) {
+    let (secs, micros) = ts.split_once('.').unwrap_or((ts, "0"));
+    (secs.parse().unwrap_or(0), micros.parse().unwrap_or(0))
 }
 
 /// An in-memory `SlackTransport`: posts and reactions are recorded, events are fed by the test.
@@ -382,6 +424,8 @@ pub struct FakeSlack {
     answers: VecDeque<String>,
     files: BTreeMap<String, Vec<u8>>,
     downloads: Vec<String>,
+    throttles: VecDeque<u64>,
+    page_size: Option<usize>,
 }
 
 impl FakeSlack {
@@ -408,6 +452,42 @@ impl FakeSlack {
     /// Slack that answered something other than digits, a dot, digits would.
     pub fn answer_next_post(&mut self, ts: &str) {
         self.answers.push_back(ts.to_owned());
+    }
+
+    /// Makes the next read (`history` or `replies`) answer that Slack is rate limiting, with
+    /// this `Retry-After`.
+    pub fn rate_limit_next_read(&mut self, retry_after_secs: u64) {
+        self.throttles.push_back(retry_after_secs);
+    }
+
+    /// Makes a page of `history` hold at most `size` messages.
+    pub fn set_page_size(&mut self, size: usize) {
+        self.page_size = Some(size.max(1));
+    }
+
+    /// Adds a message to a channel's history without an event, as one said while the door was
+    /// away. A `thread_ts` other than its own `ts` makes it a reply in that thread.
+    pub fn say(&mut self, channel: &str, message: HistoryMessage) {
+        let thread = message.thread_ts.clone().filter(|t| *t != message.ts);
+        self.history.push(Stored {
+            channel: channel.to_owned(),
+            thread,
+            message: Message {
+                ts: message.ts,
+                user: message.user,
+                bot: false,
+                text: message.text,
+            },
+            subtype: message.subtype,
+            files: message.files,
+        });
+    }
+
+    fn next_read_failure(&mut self) -> Result<(), TransportError> {
+        if let Some(retry_after_secs) = self.throttles.pop_front() {
+            return Err(TransportError::RateLimited { retry_after_secs });
+        }
+        self.next_failure()
     }
 
     fn next_failure(&mut self) -> Result<(), TransportError> {
@@ -445,6 +525,7 @@ impl FakeSlack {
             ts,
             thread,
             text,
+            files,
             ..
         } = &event
         {
@@ -457,6 +538,8 @@ impl FakeSlack {
                     bot: false,
                     text: text.clone(),
                 },
+                subtype: (!files.is_empty()).then(|| "file_share".to_owned()),
+                files: files.clone(),
             });
         }
         self.events.push(event);
@@ -484,6 +567,8 @@ impl SlackTransport for FakeSlack {
                 bot: true,
                 text: text.to_owned(),
             },
+            subtype: None,
+            files: Vec::new(),
         });
         Ok(ts)
     }
@@ -508,17 +593,74 @@ impl SlackTransport for FakeSlack {
         Ok(())
     }
 
-    fn replies(&mut self, channel: &str, root: &str) -> Result<Vec<Message>, TransportError> {
-        self.next_failure()?;
+    fn replies(
+        &mut self,
+        channel: &str,
+        root: &str,
+        oldest: Option<&str>,
+    ) -> Result<Vec<Message>, TransportError> {
+        self.next_read_failure()?;
         Ok(self
             .history
             .iter()
             .filter(|stored| {
                 stored.channel == channel
-                    && (stored.message.ts == root || stored.thread.as_deref() == Some(root))
+                    && (stored.message.ts == root
+                        || (stored.thread.as_deref() == Some(root)
+                            && oldest.map_or(true, |o| ts_key(&stored.message.ts) > ts_key(o))))
             })
             .map(|stored| stored.message.clone())
             .collect())
+    }
+
+    fn history(
+        &mut self,
+        channel: &str,
+        oldest: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
+        self.next_read_failure()?;
+        let start: usize = match cursor {
+            None => 0,
+            Some(c) => c
+                .parse()
+                .map_err(|_| TransportError::Rejected("invalid_cursor".to_owned()))?,
+        };
+        let mut top: Vec<&Stored> = self
+            .history
+            .iter()
+            .filter(|s| {
+                s.channel == channel && s.thread.is_none() && ts_key(&s.message.ts) > ts_key(oldest)
+            })
+            .collect();
+        top.sort_by(|a, b| ts_key(&b.message.ts).cmp(&ts_key(&a.message.ts)));
+        let size = self.page_size.unwrap_or(FAKE_PAGE);
+        let page = top
+            .iter()
+            .skip(start)
+            .take(size)
+            .map(|s| {
+                let latest_reply = self
+                    .history
+                    .iter()
+                    .filter(|r| {
+                        r.channel == channel && r.thread.as_deref() == Some(s.message.ts.as_str())
+                    })
+                    .map(|r| r.message.ts.clone())
+                    .max_by_key(|ts| ts_key(ts));
+                HistoryMessage {
+                    ts: s.message.ts.clone(),
+                    user: s.message.user.clone(),
+                    thread_ts: latest_reply.as_ref().map(|_| s.message.ts.clone()),
+                    latest_reply,
+                    subtype: s.subtype.clone(),
+                    text: s.message.text.clone(),
+                    files: s.files.clone(),
+                }
+            })
+            .collect();
+        let next = (start + size < top.len()).then(|| (start + size).to_string());
+        Ok((page, next))
     }
 
     fn download(&mut self, url: &str, max: u64) -> Result<Vec<u8>, TransportError> {
@@ -618,10 +760,63 @@ mod tests {
             text: "Which token?".to_owned(),
             files: Vec::new(),
         });
-        let messages = slack.replies("C1", &root).unwrap();
+        let messages = slack.replies("C1", &root, None).unwrap();
         assert_eq!(messages.len(), 2);
         assert!(messages[0].bot && messages[0].text == "Blocked on a token");
         assert!(!messages[1].bot && messages[1].user == "U1");
+    }
+
+    fn said(ts: &str, thread: Option<&str>, text: &str) -> HistoryMessage {
+        HistoryMessage {
+            ts: ts.to_owned(),
+            user: "U1".to_owned(),
+            thread_ts: thread.map(str::to_owned),
+            latest_reply: None,
+            subtype: None,
+            text: text.to_owned(),
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn history_pages_top_level_messages_after_oldest_newest_first() {
+        let mut slack = FakeSlack::new();
+        slack.set_page_size(2);
+        for n in 1..=4 {
+            slack.say("C1", said(&format!("1700000{n}00.000001"), None, &format!("m{n}")));
+        }
+        slack.say("C1", said("1700000900.000001", Some("1700000200.000001"), "reply"));
+        let (page, next) = slack.history("C1", "1700000100.000001", None).unwrap();
+        let texts: Vec<_> = page.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["m4", "m3"]);
+        let (page, next) = slack.history("C1", "1700000100.000001", next.as_deref()).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].text, "m2");
+        assert_eq!(page[0].latest_reply.as_deref(), Some("1700000900.000001"));
+        assert_eq!(page[0].thread_ts.as_deref(), Some("1700000200.000001"));
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn replies_after_oldest_keep_the_opening_message() {
+        let mut slack = FakeSlack::new();
+        slack.say("C1", said("1700000100.000001", None, "root"));
+        slack.say("C1", said("1700000200.000001", Some("1700000100.000001"), "old"));
+        slack.say("C1", said("1700000300.000001", Some("1700000100.000001"), "new"));
+        let got = slack.replies("C1", "1700000100.000001", Some("1700000200.000001")).unwrap();
+        let texts: Vec<_> = got.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["root", "new"]);
+    }
+
+    #[test]
+    fn the_next_read_can_be_rate_limited_once() {
+        let mut slack = FakeSlack::new();
+        slack.rate_limit_next_read(7);
+        assert_eq!(
+            slack.history("C1", "0.0", None).unwrap_err(),
+            TransportError::RateLimited { retry_after_secs: 7 }
+        );
+        assert!(slack.history("C1", "0.0", None).is_ok());
     }
 
     #[test]

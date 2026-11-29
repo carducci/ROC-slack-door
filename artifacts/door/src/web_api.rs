@@ -6,7 +6,7 @@ use std::io::Read;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use roc_slack_door::{Event, Message, SlackTransport, TransportError};
+use roc_slack_door::{Event, HistoryMessage, Message, SlackTransport, TransportError};
 use serde_json::{json, Value};
 
 const BASE_URL: &str = "https://slack.com/api";
@@ -154,12 +154,31 @@ impl SlackTransport for WebApi {
         }
     }
 
-    fn replies(&mut self, channel: &str, root: &str) -> Result<Vec<Message>, TransportError> {
-        let value = self.call_get("conversations.replies", &[("channel", channel), ("ts", root)])?;
+    fn replies(
+        &mut self,
+        channel: &str,
+        root: &str,
+        oldest: Option<&str>,
+    ) -> Result<Vec<Message>, TransportError> {
+        let mut query = vec![("channel", channel), ("ts", root)];
+        if let Some(oldest) = oldest {
+            query.push(("oldest", oldest));
+        }
+        let value = self.call_get("conversations.replies", &query)?;
         Ok(value["messages"]
             .as_array()
             .map(|messages| messages.iter().filter_map(message_from).collect())
             .unwrap_or_default())
+    }
+
+    /// Not yet spoken to Slack: the door's `conversations.history` is its own task.
+    fn history(
+        &mut self,
+        _channel: &str,
+        _oldest: &str,
+        _cursor: Option<&str>,
+    ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
+        Err(TransportError::Unavailable("history is not implemented".to_owned()))
     }
 
     /// A file at its private URL, with the bot token, reading no more than `max` bytes. An
@@ -247,7 +266,7 @@ mod tests {
         let (base, server) = one_answer(r#"{"ok":true,"messages":[]}"#);
         let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
         api.base_url = base;
-        api.replies("C1", "1700000000.000001").unwrap();
+        api.replies("C1", "1700000000.000001", None).unwrap();
         let request_line = server.join().unwrap();
         assert!(request_line.starts_with("GET /conversations.replies?"), "{request_line}");
         assert!(request_line.contains("channel=C1"), "{request_line}");
