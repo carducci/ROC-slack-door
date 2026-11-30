@@ -5,8 +5,11 @@
 use std::fmt;
 use std::io;
 
-use crate::seen::{ts_at, MAX_CATCH_UP_SECS};
-use crate::{parse_ts, Delivery, Event, Inbox, SlackFile, SlackTransport, Threads, TransportError};
+use crate::seen::{ts_at, Resume, MAX_CATCH_UP_SECS};
+use crate::{
+    parse_ts, Delivery, Event, HistoryMessage, Inbox, SlackFile, SlackTransport, Threads,
+    TransportError,
+};
 
 /// A message said after a channel's watermark: top-level when `thread` is none, else a reply in
 /// the thread that opens at `thread`.
@@ -18,13 +21,14 @@ struct Missed {
     files: Vec<SlackFile>,
 }
 
-/// The most messages one catch-up takes from a channel; the rest wait for the next connection.
+/// The most messages one catch-up reads of a channel, its history and its threads' replies
+/// together; the rest wait for the next connection.
 pub const MAX_CATCH_UP_MESSAGES: usize = 1000;
 
 /// Why the catch-up of a channel stopped before it was done.
 #[derive(Debug)]
 enum Stop {
-    /// The channel had more missed messages than one catch-up takes.
+    /// The catch-up read as many messages as one may, with missed messages left unread.
     Bound,
     Slack(TransportError),
     State(io::Error),
@@ -35,7 +39,7 @@ impl fmt::Display for Stop {
         match self {
             Stop::Bound => write!(
                 f,
-                "it took {MAX_CATCH_UP_MESSAGES} messages; the rest are read on the next connection"
+                "it read {MAX_CATCH_UP_MESSAGES} messages; the rest are read on the next connection"
             ),
             Stop::Slack(TransportError::RateLimited { retry_after_secs }) => {
                 write!(f, "Slack is throttling the door (retry after {retry_after_secs}s)")
@@ -77,9 +81,10 @@ pub fn catch_up<T: SlackTransport>(
     deliveries
 }
 
-/// Catches up one channel: its top-level messages after the watermark, and the replies after it
-/// in each thread with a reply after it, from a read of history 7 days further back, so a thread
-/// opened before the watermark is found.
+/// Catches up one channel, reading at most `MAX_CATCH_UP_MESSAGES` messages of it. With a resume
+/// point, the older stretch the last catch-up left unread is read first; once that reaches back
+/// to the watermark, the watermark moves to the top of what was read before it, and the reads
+/// left go to what came after.
 fn catch_up_channel<T: SlackTransport>(
     inbox: &mut Inbox,
     threads: &mut Threads<T>,
@@ -87,90 +92,183 @@ fn catch_up_channel<T: SlackTransport>(
     now: u64,
     deliveries: &mut Vec<(String, Delivery)>,
 ) -> Result<(), Stop> {
-    let Some(after) = inbox.catch_up_from(channel, now).map_err(Stop::State)? else {
-        return Ok(());
-    };
     // Nothing older than 7 days is read: a watermark is never older than that, and a thread
     // opened in the last 7 days is found however old the watermark.
     let read_from = ts_at(now.saturating_sub(MAX_CATCH_UP_SECS));
     let mut budget = MAX_CATCH_UP_MESSAGES;
-    let newer = |ts: &str| parse_ts(ts).is_some() && parse_ts(ts) > parse_ts(&after);
+    loop {
+        let Some(after) = inbox.catch_up_from(channel, now).map_err(Stop::State)? else {
+            return Ok(());
+        };
+        let resume = inbox.resume_point(channel).cloned();
+        let pass = read_back(threads, channel, &read_from, &after, resume.as_ref(), &mut budget);
+        deliver(inbox, threads, channel, pass.missed, pass.cap.as_deref(), deliveries)?;
+        inbox.set_resume_point(channel, pass.resume);
+        if let Some(stop) = pass.stop {
+            return Err(stop);
+        }
+        if pass.scan_stopped {
+            eprintln!(
+                "roc-slack-door: the thread scan of {channel} stopped at the bound of \
+                 {MAX_CATCH_UP_MESSAGES} reads; a new reply in a thread opened before the \
+                 watermark may be missed"
+            );
+        }
+        let Some(read_before) = resume else {
+            return Ok(());
+        };
+        // The older stretch is read back to the watermark, so everything up to the top of the
+        // stretch read before it is decided on.
+        inbox.hold_watermark(channel, false);
+        inbox.raise_watermark(channel, &read_before.top);
+        if budget == 0 {
+            return Err(Stop::Bound);
+        }
+    }
+}
 
-    let mut listed = Vec::new();
+/// What one read back through a channel's history, and the threads it found, came to.
+struct Pass {
+    /// What was said after the watermark in the top-level messages and the threads read.
+    missed: Vec<Missed>,
+    /// The newest time the watermark may reach, when something older than what was read is
+    /// still unread.
+    cap: Option<String>,
+    /// Where the next catch-up reads on, when this one left missed messages unread.
+    resume: Option<Resume>,
+    /// The bound stopped the read of history older than the watermark: a thread opened there
+    /// with a new reply is not found.
+    scan_stopped: bool,
+    stop: Option<Stop>,
+}
+
+/// Reads a channel's history newest first, as Slack pages it, from before the resume point when
+/// there is one, back to `read_from`, spending one of `budget` on each message read. After each
+/// page, the threads it lists with a reply after the watermark `after` are read, newest first,
+/// so what is left unread when the budget is spent is older than everything read.
+fn read_back<T: SlackTransport>(
+    threads: &mut Threads<T>,
+    channel: &str,
+    read_from: &str,
+    after: &str,
+    resume: Option<&Resume>,
+    budget: &mut usize,
+) -> Pass {
+    let newer = |ts: &str| parse_ts(ts).is_some() && parse_ts(ts) > parse_ts(after);
+    let latest = resume.map(|r| r.from.as_str());
+    let mut listed: Vec<HistoryMessage> = Vec::new();
+    let mut missed = Vec::new();
+    // The threads found whose replies were not read, by their place in `listed`.
+    let mut unread: Vec<usize> = Vec::new();
+    let mut stop = None;
+    // Whether history older than the oldest message listed is left unread.
+    let mut more = true;
     let mut cursor: Option<String> = None;
     loop {
-        let transport = threads.transport_mut();
-        let (page, next) =
-            transport.history(channel, &read_from, None, cursor.as_deref()).map_err(Stop::Slack)?;
-        // Pages come newest first: once one reaches back to the watermark, at most 1000 messages
-        // are read. Before that, every message read is missed, and the oldest are delivered first.
-        let behind = page.iter().any(|m| !newer(&m.ts));
+        let read = threads.transport_mut().history(channel, read_from, latest, cursor.as_deref());
+        let (mut page, next) = match read {
+            Ok(read) => read,
+            Err(e) => {
+                stop = Some(Stop::Slack(e));
+                break;
+            }
+        };
+        more = next.is_some() || page.len() > *budget;
+        page.truncate(*budget);
+        *budget -= page.len();
+        let first = listed.len();
         listed.extend(page);
+        for (i, root) in listed.iter().enumerate().skip(first) {
+            if !root.latest_reply.as_deref().is_some_and(newer) {
+                continue;
+            }
+            if stop.is_some() || *budget == 0 {
+                unread.push(i);
+                continue;
+            }
+            // A thread's replies are one read, taken whole.
+            match threads.transport_mut().replies(channel, &root.ts, Some(after)) {
+                Ok(replies) => {
+                    *budget = budget.saturating_sub(replies.len());
+                    missed.extend(
+                        replies
+                            .into_iter()
+                            .filter(|m| m.ts != root.ts && newer(&m.ts) && heard(m.subtype.as_deref()))
+                            .map(|m| Missed {
+                                ts: m.ts,
+                                user: if m.bot { String::new() } else { m.user },
+                                thread: Some(root.ts.clone()),
+                                text: m.text,
+                                files: m.files,
+                            }),
+                    );
+                }
+                Err(e) => {
+                    stop = Some(Stop::Slack(e));
+                    unread.push(i);
+                }
+            }
+        }
         match next {
-            Some(next) if !(behind && listed.len() >= MAX_CATCH_UP_MESSAGES) => cursor = Some(next),
+            Some(next) if more && stop.is_none() && *budget > 0 => cursor = Some(next),
             _ => break,
         }
     }
 
-    let mut missed: Vec<Missed> = listed
-        .iter()
-        .filter(|m| newer(&m.ts) && heard(m.subtype.as_deref()))
-        .map(|m| Missed {
+    missed.extend(listed.iter().filter(|m| newer(&m.ts) && heard(m.subtype.as_deref())).map(|m| {
+        Missed {
             ts: m.ts.clone(),
             user: m.user.clone(),
             thread: None,
             text: m.text.clone(),
             files: m.files.clone(),
-        })
-        .collect();
-    let mut roots: Vec<String> = listed
-        .iter()
-        .filter(|m| m.latest_reply.as_deref().is_some_and(newer))
-        .map(|m| m.ts.clone())
-        .collect();
-    roots.sort_by_key(|ts| parse_ts(ts));
-
-    for root in roots {
-        // Every reply in a thread comes after its opening message, so what is older than this
-        // one is all known: deliver it before reading on.
-        deliver_through(inbox, threads, channel, &mut missed, Some(&root), &mut budget, deliveries)?;
-        let replies = threads.transport_mut().replies(channel, &root, Some(&after));
-        missed.extend(
-            replies
-                .map_err(Stop::Slack)?
-                .into_iter()
-                .filter(|m| m.ts != root && newer(&m.ts) && heard(m.subtype.as_deref()))
-                .map(|m| Missed {
-                    ts: m.ts,
-                    user: if m.bot { String::new() } else { m.user },
-                    thread: Some(root.clone()),
-                    text: m.text,
-                    files: m.files,
-                }),
-        );
-    }
-    deliver_through(inbox, threads, channel, &mut missed, None, &mut budget, deliveries)
+        }
+    }));
+    let oldest = listed.last().map(|m| m.ts.as_str());
+    // Top-level messages after the watermark, older than all read, are left unread.
+    let gap = more && oldest.map_or(true, newer);
+    let scan_stopped = more && !gap;
+    let slack_stopped = matches!(stop, Some(Stop::Slack(_)));
+    let cap = if gap || (scan_stopped && slack_stopped) {
+        Some(after.to_owned())
+    } else if let Some(&i) = unread.last() {
+        // A reply in the oldest thread left unread comes after its opening message.
+        Some(if newer(&listed[i].ts) { listed[i].ts.clone() } else { after.to_owned() })
+    } else {
+        resume.map(|r| r.top.clone())
+    };
+    // Slack's `latest` is not inclusive: read on from the message just newer than the newest
+    // thread left unread, or from the oldest message read.
+    let from = match unread.first() {
+        Some(0) => latest.map(str::to_owned),
+        Some(&i) => Some(listed[i - 1].ts.clone()),
+        None if gap => oldest.or(latest).map(str::to_owned),
+        None => None,
+    };
+    let resume = from.map(|from| Resume {
+        top: resume
+            .map(|r| r.top.clone())
+            .or_else(|| listed.first().map(|m| m.ts.clone()))
+            .unwrap_or_else(|| from.clone()),
+        from,
+    });
+    let stop = stop.or_else(|| (gap || !unread.is_empty()).then_some(Stop::Bound));
+    Pass { missed, cap, resume, scan_stopped: scan_stopped && stop.is_none(), stop }
 }
 
-/// Delivers, oldest first, each missed message no newer than `through` (all of them with none),
-/// and takes it from `missed`. Each one spends one of `budget`; one due when it is spent stops
-/// the catch-up, so the next connection reads on from the last one delivered.
-fn deliver_through<T: SlackTransport>(
+/// Delivers what was missed, oldest first. The watermark moves with each one up to `cap`, when
+/// there is one, and is held there: something older than the rest is still unread.
+fn deliver<T: SlackTransport>(
     inbox: &mut Inbox,
     threads: &mut Threads<T>,
     channel: &str,
-    missed: &mut Vec<Missed>,
-    through: Option<&str>,
-    budget: &mut usize,
+    mut missed: Vec<Missed>,
+    cap: Option<&str>,
     deliveries: &mut Vec<(String, Delivery)>,
 ) -> Result<(), Stop> {
     missed.sort_by_key(|m| parse_ts(&m.ts));
-    let due = through.map_or(missed.len(), |through| {
-        missed.partition_point(|m| parse_ts(&m.ts) <= parse_ts(through))
-    });
-    let taken = due.min(*budget);
-    *budget -= taken;
-    for m in missed.drain(..taken) {
+    for m in missed {
+        inbox.hold_watermark(channel, cap.is_some_and(|cap| parse_ts(&m.ts) > parse_ts(cap)));
         let event = Event::Message {
             id: format!("catchup:{channel}:{}", m.ts),
             channel: channel.to_owned(),
@@ -182,16 +280,14 @@ fn deliver_through<T: SlackTransport>(
         };
         deliveries.extend(inbox.deliver_to(event, threads).map_err(Stop::State)?);
     }
-    if taken < due {
-        return Err(Stop::Bound);
-    }
+    inbox.hold_watermark(channel, cap.is_some());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FakeSlack, HistoryMessage};
+    use crate::FakeSlack;
     use ikigai_core::Capability;
     use std::path::PathBuf;
 
@@ -364,21 +460,122 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_catch_up_takes_at_most_a_thousand_messages_and_the_next_one_the_rest() {
-        let (mut inbox, mut threads) = door("bound");
-        catch_up(&mut inbox, &mut threads, at(13, 16));
-        let missed = MAX_CATCH_UP_MESSAGES as u64 + 5;
-        for n in 0..missed {
+    /// Says `count` top-level messages in `gonk-chat` at 14:00, a microsecond apart, numbered
+    /// from `from`.
+    fn say_many(threads: &mut Threads<FakeSlack>, from: u64, count: u64) {
+        for n in from..from + count {
             let ts = format!("{}.{n:06}", at(14, 0));
             threads.transport_mut().say("C1", said("U1", &ts, None, &format!("m{n}")));
         }
+    }
+
+    /// The text of the message `say_many` numbered `n`.
+    fn numbered(n: u64) -> String {
+        format!("m{n}")
+    }
+
+    #[test]
+    fn a_catch_up_reads_at_most_a_thousand_messages_and_the_next_one_the_older_rest() {
+        let (mut inbox, mut threads) = door("bound");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        let watermark = inbox.watermark("C1").unwrap().to_owned();
+        say_many(&mut threads, 0, MAX_CATCH_UP_MESSAGES as u64 + 5);
+
+        // Slack answers the newest first: the first connection reads the newest 1000, delivers
+        // them oldest first, and keeps the watermark short of the 5 older ones it did not read.
         let first = catch_up(&mut inbox, &mut threads, at(22, 12));
-        assert_eq!(first.len(), MAX_CATCH_UP_MESSAGES);
-        assert_eq!(texts(&first).last().map(String::as_str), Some("m999"));
-        assert_eq!(inbox.watermark("C1"), Some(format!("{}.000999", at(14, 0)).as_str()));
+        let newest: Vec<_> = (5..1005).map(numbered).collect();
+        assert_eq!(texts(&first), newest);
+        assert_eq!(inbox.watermark("C1"), Some(watermark.as_str()));
+        let reads = threads.transport().history_reads().len();
+        assert_eq!(reads, 10 + 1, "10 pages of 100 in gonk-chat, and fixme's one");
+
+        // A restart keeps the resume point, and the next connection reads the older rest.
+        let mut inbox = reopen("bound");
         let rest = catch_up(&mut inbox, &mut threads, at(22, 20));
-        assert_eq!(texts(&rest), ["m1000", "m1001", "m1002", "m1003", "m1004"]);
+        assert_eq!(texts(&rest), ["m0", "m1", "m2", "m3", "m4"]);
+        assert_eq!(inbox.watermark("C1"), Some(format!("{}.001004", at(14, 0)).as_str()));
+        assert_eq!(inbox.resume_point("C1"), None);
+    }
+
+    #[test]
+    fn a_gap_of_many_thousands_is_read_a_thousand_at_a_time_and_each_message_lands_once() {
+        let (mut inbox, mut threads) = door("thousands");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        say_many(&mut threads, 0, 2500);
+        let mut landed = Vec::new();
+        for minute in 0..4 {
+            let before = threads.transport().history_reads().len();
+            landed.extend(texts(&catch_up(&mut inbox, &mut threads, at(22, minute))));
+            let pages = threads.transport().history_reads().len() - before;
+            // At most 10 pages of 100 in gonk-chat, and fixme's one.
+            assert!(pages <= 10 + 1, "connection {minute} read {pages} pages of 100");
+        }
+        landed.sort();
+        let mut all: Vec<_> = (0..2500).map(numbered).collect();
+        all.sort();
+        assert_eq!(landed, all);
+        assert_eq!(inbox.watermark("C1"), Some(format!("{}.002499", at(14, 0)).as_str()));
+    }
+
+    #[test]
+    fn what_was_said_after_a_bound_stop_is_read_once_the_older_rest_is() {
+        let (mut inbox, mut threads) = door("after-bound");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        say_many(&mut threads, 0, 1005);
+        catch_up(&mut inbox, &mut threads, at(22, 12));
+        // Heard live, then the door is away again: neither moves the watermark past the 5.
+        threads.transport_mut().feed(Event::Message {
+            id: "Ev1".to_owned(),
+            channel: "C1".to_owned(),
+            user: "U1".to_owned(),
+            ts: ts(22, 13),
+            thread: None,
+            text: "heard live".to_owned(),
+            files: Vec::new(),
+        });
+        for event in threads.transport_mut().take_events() {
+            assert!(inbox.deliver_to(event, &mut threads).unwrap().is_some());
+        }
+        assert_eq!(inbox.watermark("C1"), Some(format!("{}.000000", at(13, 16)).as_str()));
+        threads.transport_mut().say("C1", said("U1", &ts(23, 0), None, "said while away again"));
+        let next = catch_up(&mut inbox, &mut threads, at(23, 30));
+        assert_eq!(texts(&next), ["m0", "m1", "m2", "m3", "m4", "said while away again"]);
+        assert_eq!(inbox.watermark("C1"), Some(ts(23, 0).as_str()));
+    }
+
+    #[test]
+    fn a_thread_found_when_the_bound_is_spent_is_read_by_the_next_connection() {
+        let (mut inbox, mut threads) = door("thread-at-bound");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        // An older thread with a new reply, then 999 top-level messages: the history read spends
+        // the bound before the thread's replies are read.
+        threads.transport_mut().say("C1", said("U1", &ts(13, 30), None, "the question"));
+        threads.transport_mut().say("C1", said("U1", &ts(13, 45), Some(&ts(13, 30)), "the answer"));
+        say_many(&mut threads, 0, 999);
+        let first = catch_up(&mut inbox, &mut threads, at(22, 12));
+        assert_eq!(first.len(), 1000);
+        assert!(!texts(&first).contains(&"the answer".to_owned()));
+        assert_eq!(inbox.watermark("C1"), Some(ts(13, 30).as_str()));
+        let next = catch_up(&mut inbox, &mut threads, at(22, 20));
+        assert_eq!(texts(&next), ["the answer"]);
+        assert_eq!(inbox.watermark("C1"), Some(format!("{}.000998", at(14, 0)).as_str()));
+    }
+
+    #[test]
+    fn the_thread_scan_stops_at_the_bound_and_the_watermark_moves_on() {
+        let (mut inbox, mut threads) = door("scan-bound");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        // 1000 messages from before the watermark fill the bound; one was said while away.
+        for n in 0..1000u64 {
+            let then = format!("{}.000100", at(13, 0) - n * 60);
+            threads.transport_mut().say("C1", said("U1", &then, None, "before"));
+        }
+        threads.transport_mut().say("C1", said("U1", &ts(14, 0), None, "missed"));
+        let delivered = catch_up(&mut inbox, &mut threads, at(22, 12));
+        assert_eq!(texts(&delivered), ["missed"]);
+        assert_eq!(inbox.watermark("C1"), Some(ts(14, 0).as_str()));
+        assert_eq!(inbox.resume_point("C1"), None);
     }
 
     /// Two missed top-level messages in `gonk-chat`, the second opening a thread with three
