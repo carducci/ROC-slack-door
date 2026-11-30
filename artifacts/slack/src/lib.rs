@@ -600,7 +600,7 @@ impl SlackTransport for FakeSlack {
         oldest: Option<&str>,
     ) -> Result<Vec<Message>, TransportError> {
         self.next_read_failure()?;
-        Ok(self
+        let mut found: Vec<&Stored> = self
             .history
             .iter()
             .filter(|stored| {
@@ -609,8 +609,9 @@ impl SlackTransport for FakeSlack {
                         || (stored.thread.as_deref() == Some(root)
                             && oldest.map_or(true, |o| ts_key(&stored.message.ts) > ts_key(o))))
             })
-            .map(|stored| stored.message.clone())
-            .collect())
+            .collect();
+        found.sort_by_key(|stored| ts_key(&stored.message.ts));
+        Ok(found.into_iter().map(|stored| stored.message.clone()).collect())
     }
 
     fn history(
@@ -620,24 +621,30 @@ impl SlackTransport for FakeSlack {
         cursor: Option<&str>,
     ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
         self.next_read_failure()?;
-        let start: usize = match cursor {
-            None => 0,
-            Some(c) => c
-                .parse()
-                .map_err(|_| TransportError::Rejected("invalid_cursor".to_owned()))?,
+        // The cursor is the `ts` of the last message read: the next page is what is older.
+        let before = match cursor {
+            None => None,
+            Some(c) => match c.split_once('.') {
+                Some((s, m)) if s.parse::<u64>().is_ok() && m.parse::<u64>().is_ok() => {
+                    Some(ts_key(c))
+                }
+                _ => return Err(TransportError::Rejected("invalid_cursor".to_owned())),
+            },
         };
         let mut top: Vec<&Stored> = self
             .history
             .iter()
             .filter(|s| {
-                s.channel == channel && s.thread.is_none() && ts_key(&s.message.ts) > ts_key(oldest)
+                s.channel == channel
+                    && s.thread.is_none()
+                    && ts_key(&s.message.ts) > ts_key(oldest)
+                    && before.map_or(true, |b| ts_key(&s.message.ts) < b)
             })
             .collect();
         top.sort_by(|a, b| ts_key(&b.message.ts).cmp(&ts_key(&a.message.ts)));
         let size = self.page_size.unwrap_or(FAKE_PAGE);
         let page = top
             .iter()
-            .skip(start)
             .take(size)
             .map(|s| {
                 let latest_reply = self
@@ -659,7 +666,7 @@ impl SlackTransport for FakeSlack {
                 }
             })
             .collect();
-        let next = (start + size < top.len()).then(|| (start + size).to_string());
+        let next = (size < top.len()).then(|| top[size - 1].message.ts.clone());
         Ok((page, next))
     }
 
