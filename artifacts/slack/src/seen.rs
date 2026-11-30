@@ -1,7 +1,8 @@
 //! The watermarks: for each declared channel, the newest message time the door has heard live or
 //! read in a catch-up, kept in `seen.tsv` in the state directory as the channel's Slack id, a tab
 //! and the time. A catch-up reads what came after it. A catch-up that stopped with older messages
-//! unread adds its resume point, as two more tab-separated times (see [`Resume`]).
+//! unread adds its resume point, as two more tab-separated times (see [`Resume`]). A thread scan
+//! that stopped at the bound adds `scan` and its scan point, two more times (see [`Scan`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -23,6 +24,8 @@ pub(crate) struct Seen {
     marks: BTreeMap<String, String>,
     /// The resume points, by channel id.
     resume: BTreeMap<String, Resume>,
+    /// The scan points, by channel id.
+    scan: BTreeMap<String, Scan>,
     moved: bool,
     /// The channels whose last catch-up stopped before it was done. Their watermarks stay where
     /// the catch-up left them, so the next one reads what it missed.
@@ -38,6 +41,18 @@ pub(crate) struct Resume {
     pub(crate) from: String,
     pub(crate) top: String,
 }
+
+/// Where a thread scan that stopped at the bound left a channel: the history before `from` (Slack's
+/// `latest`) is not yet scanned for threads with a reply after `after`, the watermark the scan
+/// read after. The next catch-up scans on from there before it scans below the watermark again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Scan {
+    pub(crate) from: String,
+    pub(crate) after: String,
+}
+
+/// The field in `seen.tsv` before a scan point's two times.
+const SCAN_TAG: &str = "scan";
 
 /// `secs` as a Slack timestamp: `1700000000.000000`.
 pub(crate) fn ts_at(secs: u64) -> String {
@@ -56,19 +71,29 @@ impl Seen {
         };
         let mut marks = BTreeMap::new();
         let mut resume = BTreeMap::new();
+        let mut scan = BTreeMap::new();
+        let times = |times: &[&str]| times.len() == 2 && times.iter().all(|t| is_slack_ts(t));
         for line in text.lines().filter(|line| !line.is_empty()) {
             let fields: Vec<&str> = line.split('\t').collect();
-            match fields[..] {
-                [channel, ts, ref rest @ ..]
+            let (points, scanned) = match fields.iter().position(|f| *f == SCAN_TAG) {
+                Some(at) => (&fields[..at], Some(&fields[at + 1..])),
+                None => (&fields[..], None),
+            };
+            match points {
+                [channel, ts, rest @ ..]
                     if !channel.is_empty()
                         && is_slack_ts(ts)
-                        && (rest.is_empty() || rest.len() == 2)
-                        && rest.iter().all(|r| is_slack_ts(r)) =>
+                        && (rest.is_empty() || times(rest))
+                        && scanned.map_or(true, times) =>
                 {
-                    marks.insert(channel.to_owned(), ts.to_owned());
+                    marks.insert((*channel).to_owned(), (*ts).to_owned());
                     if let [from, top] = rest {
                         let point = Resume { from: (*from).to_owned(), top: (*top).to_owned() };
-                        resume.insert(channel.to_owned(), point);
+                        resume.insert((*channel).to_owned(), point);
+                    }
+                    if let Some([from, after]) = scanned {
+                        let point = Scan { from: (*from).to_owned(), after: (*after).to_owned() };
+                        scan.insert((*channel).to_owned(), point);
                     }
                 }
                 _ => {
@@ -83,6 +108,7 @@ impl Seen {
             state_dir: state_dir.to_owned(),
             marks,
             resume,
+            scan,
             moved: false,
             held: BTreeSet::new(),
         })
@@ -107,6 +133,23 @@ impl Seen {
         match point {
             Some(point) => self.resume.insert(channel.to_owned(), point),
             None => self.resume.remove(channel),
+        };
+        self.moved = true;
+    }
+
+    /// The scan point of `channel`, when its last thread scan stopped at the bound.
+    pub(crate) fn scan_point(&self, channel: &str) -> Option<&Scan> {
+        self.scan.get(channel)
+    }
+
+    /// Sets or clears the scan point of `channel`, saved as a resume point is.
+    pub(crate) fn set_scan_point(&mut self, channel: &str, point: Option<Scan>) {
+        if self.scan.get(channel) == point.as_ref() {
+            return;
+        }
+        match point {
+            Some(point) => self.scan.insert(channel.to_owned(), point),
+            None => self.scan.remove(channel),
         };
         self.moved = true;
     }
@@ -142,10 +185,14 @@ impl Seen {
         let tmp = self.state_dir.join("seen.tsv.tmp");
         let mut file = fs::File::create(&tmp)?;
         for (channel, ts) in &self.marks {
-            match self.resume.get(channel) {
-                Some(Resume { from, top }) => writeln!(file, "{channel}\t{ts}\t{from}\t{top}")?,
-                None => writeln!(file, "{channel}\t{ts}")?,
+            write!(file, "{channel}\t{ts}")?;
+            if let Some(Resume { from, top }) = self.resume.get(channel) {
+                write!(file, "\t{from}\t{top}")?;
             }
+            if let Some(Scan { from, after }) = self.scan.get(channel) {
+                write!(file, "\t{SCAN_TAG}\t{from}\t{after}")?;
+            }
+            writeln!(file)?;
         }
         file.sync_all()?;
         fs::rename(tmp, self.state_dir.join(SEEN_FILE))?;

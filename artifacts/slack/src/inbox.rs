@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::conversation::utc;
 use crate::intake::{self, Accepts};
-use crate::seen::{ts_at, Resume, Seen, MAX_CATCH_UP_SECS};
+use crate::seen::{ts_at, Resume, Scan, Seen, MAX_CATCH_UP_SECS};
 use crate::{check_key, is_slack_ts, Event, Files, Objects, SlackTransport, Threads};
 
 /// The file in the state directory that lists the ids of events already delivered, and the
@@ -212,6 +212,17 @@ impl Inbox {
     /// Sets or clears the resume point of `channel`, saved with the watermarks.
     pub(crate) fn set_resume_point(&mut self, channel: &str, point: Option<Resume>) {
         self.seen.set_resume_point(channel, point);
+    }
+
+    /// The scan point of `channel` (a Slack id), when its last thread scan stopped at the bound:
+    /// the next catch-up scans on from before it.
+    pub(crate) fn scan_point(&self, channel: &str) -> Option<&Scan> {
+        self.seen.scan_point(channel)
+    }
+
+    /// Sets or clears the scan point of `channel`, saved with the watermarks.
+    pub(crate) fn set_scan_point(&mut self, channel: &str, point: Option<Scan>) {
+        self.seen.set_scan_point(channel, point);
     }
 
     /// Raises the watermark of `channel` to `ts` unless it is held, as a message decided on does.
@@ -1072,5 +1083,42 @@ mod tests {
         second.save_watermarks().unwrap();
         assert_eq!(inbox(&dir).resume_point(CHANNEL), None);
         assert_eq!(inbox(&dir).watermark(CHANNEL), Some("1700000000.000000"));
+    }
+
+    #[test]
+    fn a_scan_point_is_saved_beside_the_resume_point_and_cleared() {
+        let dir = scratch("watermark-scan");
+        let mut first = inbox(&dir);
+        first.catch_up_from(CHANNEL, 1_700_000_000).unwrap();
+        let scan =
+            Scan { from: "1699990000.000001".to_owned(), after: "1700000000.000000".to_owned() };
+        first.set_scan_point(CHANNEL, Some(scan.clone()));
+        first.save_watermarks().unwrap();
+        let line = "C1\t1700000000.000000\tscan\t1699990000.000001\t1700000000.000000\n";
+        assert_eq!(fs::read_to_string(dir.join("seen.tsv")).unwrap(), line);
+        let point =
+            Resume { from: "1700000300.000001".to_owned(), top: "1700000900.000001".to_owned() };
+        let mut second = inbox(&dir);
+        assert_eq!(second.scan_point(CHANNEL), Some(&scan));
+        second.set_resume_point(CHANNEL, Some(point.clone()));
+        second.save_watermarks().unwrap();
+        let third = inbox(&dir);
+        assert_eq!((third.resume_point(CHANNEL), third.scan_point(CHANNEL)), (Some(&point), Some(&scan)));
+        let mut fourth = inbox(&dir);
+        fourth.set_scan_point(CHANNEL, None);
+        fourth.save_watermarks().unwrap();
+        assert_eq!(inbox(&dir).scan_point(CHANNEL), None);
+        assert_eq!(inbox(&dir).resume_point(CHANNEL), Some(&point));
+    }
+
+    #[test]
+    fn a_scan_point_that_is_not_two_times_is_refused() {
+        let dir = scratch("watermark-scan-bad");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("seen.tsv"), "C1\t1700000000.000001\tscan\t1700000300.000001\n").unwrap();
+        assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
+        fs::write(dir.join("seen.tsv"), "C1\t1700000000.000001\tscan\tsoon\t1700000300.000001\n")
+            .unwrap();
+        assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
     }
 }
