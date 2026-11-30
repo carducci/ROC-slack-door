@@ -7,6 +7,7 @@
 //! `out`.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use ikigai_core::{
@@ -18,10 +19,64 @@ use roc_slack_door::{
     Refusal, SlackTransport, ThreadError, Threads, FILE_DELETE, FILE_READ, READ,
 };
 
-use roc_slack_door::Delivery;
+use roc_slack_door::{utc, Delivery};
 
 /// The threads, shared by every endpoint and the inbox loop.
 pub type Shared<T> = Arc<Mutex<Threads<T>>>;
+
+/// How long the door may be without a working Socket Mode connection before an inbox read says
+/// so: a short drop and its reconnect are not reported.
+pub const AWAY_GRACE: Duration = Duration::from_secs(120);
+
+/// Whether the door can reach Slack: since when it has been away, or nothing while a connection
+/// works. The inbox loop tells it each `hello` and each lost connection; the inbox endpoint asks
+/// it before a read.
+#[derive(Clone)]
+pub struct Link {
+    away_since: Arc<Mutex<Option<SystemTime>>>,
+    clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+}
+
+impl Link {
+    /// A door that started at `start` and has had no `hello` yet, telling the time by `clock`.
+    pub fn starting(start: SystemTime, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        Link { away_since: Arc::new(Mutex::new(Some(start))), clock: Arc::new(clock) }
+    }
+
+    /// A link that is never away, for a kernel no Socket Mode connection reports to.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn connected() -> Self {
+        Link { away_since: Arc::new(Mutex::new(None)), clock: Arc::new(SystemTime::now) }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Option<SystemTime>> {
+        self.away_since.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A connection said `hello`: the door is no longer away.
+    pub fn hello(&self) {
+        *self.state() = None;
+    }
+
+    /// The connection dropped, or one could not be opened, at `at`. A door already away stays
+    /// away since the first time.
+    pub fn lost(&self, at: SystemTime) {
+        self.state().get_or_insert(at);
+    }
+
+    /// Since when the door has been away, once that has lasted `AWAY_GRACE` or longer.
+    pub fn away_since(&self) -> Option<SystemTime> {
+        let since = (*self.state())?;
+        let away = (self.clock)().duration_since(since).unwrap_or_default();
+        (away >= AWAY_GRACE).then_some(since)
+    }
+}
+
+/// The refusal of an inbox read while the door has been away since `since`.
+fn disconnected(since: SystemTime) -> Error {
+    let secs = since.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    Error::Unavailable(format!("slack-disconnected: since {}", utc(&format!("{secs}.000000"))))
+}
 
 /// A library refusal or failure, as the kernel's error taxonomy names it.
 fn to_error(error: ThreadError) -> Error {
@@ -232,12 +287,15 @@ impl<T: SlackTransport + Send + 'static> Endpoint for ChannelEndpoint<T> {
 /// `read` and nothing else: the intray is called through a kernel no caller can address, under the
 /// root capability narrowed to the one intray capability that verb needs. Every other verb, Sink
 /// included, is refused before the intray is touched, so a caller never writes a tuple into an
-/// inbox; only the door's own deliveries do (`drop_delivery`).
+/// inbox; only the door's own deliveries do (`drop_delivery`). While the door has been away from
+/// Slack for `AWAY_GRACE`, a Source is refused as `slack-disconnected`, so an inbox that cannot
+/// fill does not read as an empty one; a Delete still takes.
 pub struct InboxEndpoint {
     spaces: Kernel,
     declared: Vec<String>,
     /// The declared channel this binding is bound under by its literal name.
     channel: String,
+    link: Link,
 }
 
 #[async_trait]
@@ -257,6 +315,11 @@ impl Endpoint for InboxEndpoint {
         };
         require(inv.capability, name, READ)
             .map_err(|refusal| to_error(ThreadError::Refused(refusal)))?;
+        if inv.request.verb == Verb::Source {
+            if let Some(since) = self.link.away_since() {
+                return Err(disconnected(since));
+            }
+        }
         let target = Iri::parse(&format!("urn:space:{name}"))
             .map_err(|e| Error::Endpoint(format!("{e:?}")))?;
         let mut request = inv.request.clone();
@@ -334,11 +397,13 @@ impl<T: SlackTransport + Send + 'static> Endpoint for FileEndpoint<T> {
 /// The Slack resources, bound per declared channel. The reaction template is bound before the
 /// thread's: its final variable would otherwise take the whole reaction IRI as a key. The inbox
 /// template is bound after the thread and reaction templates, so an address ending in `:inbox`
-/// that they match is theirs, and before the catch-all.
+/// that they match is theirs, and before the catch-all. `link` says whether the door can reach
+/// Slack, for the inbox.
 pub fn slack_space<T: SlackTransport + Send + 'static>(
     threads: Shared<T>,
     declared: Vec<String>,
     root: std::path::PathBuf,
+    link: Link,
 ) -> EndpointSpace {
     let mut space = EndpointSpace::new();
     // The spaces directory sits in the state directory, beside `files/` and `objects/`.
@@ -382,6 +447,7 @@ pub fn slack_space<T: SlackTransport + Send + 'static>(
                     spaces: intray(root.clone()),
                     declared: declared.clone(),
                     channel: channel.clone(),
+                    link: link.clone(),
                 },
             )
             .bind(
@@ -413,13 +479,26 @@ pub fn intray(root: std::path::PathBuf) -> Kernel {
 }
 
 /// The kernel the door serves: the Slack resources only. `urn:space:{name}` is bound to nothing
-/// here, under any capability; the inboxes are reached at `urn:slack:channel:{name}:inbox`.
+/// here, under any capability; the inboxes are reached at `urn:slack:channel:{name}:inbox`. Its
+/// inboxes are never away from Slack: `kernel_with` takes the door's `Link`. Only tests serve one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn kernel<T: SlackTransport + Send + 'static>(
     threads: Shared<T>,
     root: std::path::PathBuf,
     declared: Vec<String>,
 ) -> Kernel {
-    Kernel::with_meta_renderer(Arc::new(slack_space(threads, declared, root)), Arc::new(JsonMeta))
+    kernel_with(threads, root, declared, Link::connected())
+}
+
+/// `kernel`, whose inboxes refuse a read while `link` says the door has been away from Slack.
+pub fn kernel_with<T: SlackTransport + Send + 'static>(
+    threads: Shared<T>,
+    root: std::path::PathBuf,
+    declared: Vec<String>,
+    link: Link,
+) -> Kernel {
+    let space = slack_space(threads, declared, root, link);
+    Kernel::with_meta_renderer(Arc::new(space), Arc::new(JsonMeta))
 }
 
 /// Renders a `Description` as the JSON a mount forwards to a caller who asks for `Meta` with
@@ -558,7 +637,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let threads = Arc::new(Mutex::new(Threads::open(&dir, "C1", FakeSlack::new()).unwrap()));
         let declared = vec!["gonk-chat".to_owned()];
-        let spaces: Vec<Arc<dyn Space>> = vec![Arc::new(slack_space(threads, declared, dir.join("spaces")))];
+        let space = slack_space(threads, declared, dir.join("spaces"), Link::connected());
+        let spaces: Vec<Arc<dyn Space>> = vec![Arc::new(space)];
         let kernel = Kernel::with_meta_renderer(Arc::new(Fallback::new(spaces)), Arc::new(PlainRenderer));
         let request = Request::new(Verb::Source, Iri::parse("urn:kernel:catalog").unwrap());
         let catalog = futures_executor::block_on(kernel.issue(request, &Capability::root())).unwrap();
@@ -684,6 +764,71 @@ mod tests {
             text: text.to_owned(),
             files: Vec::new(),
         }
+    }
+
+    /// 2026-11-29T`h`:`m`:00Z.
+    fn on_the_day(h: u64, m: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_795_910_400 + h * 3600 + m * 60)
+    }
+
+    /// `two_channel_door`, started at 13:00, whose link the test tells, on a clock the test sets.
+    fn door_with_link(name: &str) -> (Kernel, Link, Arc<Mutex<SystemTime>>) {
+        let dir = std::env::temp_dir().join(format!("roc-door-serve-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let channels = [("gonk-chat".to_owned(), "C1".to_owned()), ("fixme".to_owned(), "C2".to_owned())];
+        let threads = Arc::new(Mutex::new(Threads::open_channels(&dir, &channels, FakeSlack::new()).unwrap()));
+        let now = Arc::new(Mutex::new(on_the_day(13, 0)));
+        let clock = Arc::clone(&now);
+        let link = Link::starting(on_the_day(13, 0), move || *clock.lock().unwrap());
+        let declared = vec!["gonk-chat".to_owned(), "fixme".to_owned()];
+        let kernel = kernel_with(threads, dir.join("spaces"), declared, link.clone());
+        (kernel, link, now)
+    }
+
+    #[test]
+    fn an_inbox_read_while_the_machine_is_offline_is_refused_naming_since_when() {
+        let (kernel, link, now) = door_with_link("offline");
+        drop_delivery(&intray_of("offline"), "gonk-chat", &a_message("carducci-54", "U1", "hi")).unwrap();
+        link.hello();
+        link.lost(on_the_day(13, 17));
+        *now.lock().unwrap() = on_the_day(13, 20);
+        let inbox = "urn:slack:channel:gonk-chat:inbox";
+        match issue(&kernel, Verb::Source, inbox) {
+            Err(Error::Unavailable(why)) => assert_eq!(why, "slack-disconnected: since 2026-11-29T13:17:00Z"),
+            other => panic!("an inbox read while offline answered {other:?}"),
+        }
+        // A retry a minute later is still away since 13:17, not since the retry.
+        link.lost(on_the_day(13, 21));
+        let again = issue(&kernel, Verb::Source, inbox).unwrap_err().to_string();
+        assert!(again.contains("since 2026-11-29T13:17:00Z"), "{again}");
+        // Taking what is there still works.
+        let taken = issue(&kernel, Verb::Delete, inbox).unwrap();
+        assert!(String::from_utf8_lossy(&taken.bytes).contains("carducci-54"));
+        link.hello();
+        assert!(issue(&kernel, Verb::Source, inbox).is_ok(), "a hello did not answer the inbox again");
+    }
+
+    #[test]
+    fn a_short_drop_is_not_reported() {
+        let (kernel, link, now) = door_with_link("short-drop");
+        link.hello();
+        link.lost(on_the_day(13, 17));
+        *now.lock().unwrap() = on_the_day(13, 17) + Duration::from_secs(30);
+        assert!(issue(&kernel, Verb::Source, "urn:slack:channel:fixme:inbox").is_ok());
+        link.hello();
+        *now.lock().unwrap() = on_the_day(13, 30);
+        assert!(issue(&kernel, Verb::Source, "urn:slack:channel:fixme:inbox").is_ok());
+    }
+
+    #[test]
+    fn a_door_that_never_said_hello_is_away_since_it_started_once_the_grace_is_over() {
+        let (kernel, _link, now) = door_with_link("never-hello");
+        *now.lock().unwrap() = on_the_day(13, 0) + AWAY_GRACE - Duration::from_secs(1);
+        assert!(issue(&kernel, Verb::Source, "urn:slack:channel:gonk-chat:inbox").is_ok());
+        *now.lock().unwrap() = on_the_day(13, 0) + AWAY_GRACE;
+        let refused = issue(&kernel, Verb::Source, "urn:slack:channel:gonk-chat:inbox").unwrap_err();
+        assert_eq!(refused.to_string().contains("slack-disconnected: since 2026-11-29T13:00:00Z"), true, "{refused}");
     }
 
     #[test]

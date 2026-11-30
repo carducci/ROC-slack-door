@@ -9,25 +9,33 @@ use std::time::Duration;
 use roc_slack_door::{Event, HistoryMessage, Message, SlackTransport, TransportError};
 use serde_json::{json, Value};
 
+use crate::socket::{files_of, Heard};
+
 const BASE_URL: &str = "https://slack.com/api";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The Web API, speaking as the door's bot, and the events its Socket Mode connection sends.
+/// The Web API, speaking as the door's bot, and what its Socket Mode connection hears.
 pub struct WebApi {
     agent: ureq::Agent,
     base_url: String,
     token: String,
-    events: Receiver<Event>,
+    heard: Receiver<Heard>,
 }
 
 impl WebApi {
-    pub fn new(bot_token: &str, events: Receiver<Event>) -> Self {
+    pub fn new(bot_token: &str, heard: Receiver<Heard>) -> Self {
         WebApi {
             agent: ureq::AgentBuilder::new().timeout(TIMEOUT).build(),
             base_url: BASE_URL.to_owned(),
             token: bot_token.to_owned(),
-            events,
+            heard,
         }
+    }
+
+    /// What the Socket Mode connection has heard since the last call, in order: each `hello`,
+    /// each lost connection and each event.
+    pub fn take_heard(&mut self) -> Vec<Heard> {
+        self.heard.try_iter().collect()
     }
 
     /// One Web API method. Slack answers HTTP 200 with `ok`; a false `ok` is a refusal with the
@@ -108,8 +116,33 @@ fn message_from(value: &Value) -> Option<Message> {
         Some(user) => (user.to_owned(), false),
         None => (value["bot_id"].as_str()?.to_owned(), true),
     };
-    Some(Message { ts, user, bot, text })
+    let subtype = subtype_of(value);
+    Some(Message { ts, user, bot, text, subtype, files: files_of(value) })
 }
+
+/// A message's subtype. One that is present but not a string is still a subtype, as `socket.rs`
+/// reads it, so the message is not taken for a plain one.
+fn subtype_of(value: &Value) -> Option<String> {
+    value.get("subtype").map(|subtype| subtype.as_str().unwrap_or("unknown").to_owned())
+}
+
+/// A message from `conversations.history`. A message with no `user` came from a bot, and has
+/// an empty one.
+fn history_message_from(value: &Value) -> Option<HistoryMessage> {
+    let text_of = |field: &str| value[field].as_str().map(str::to_owned);
+    Some(HistoryMessage {
+        ts: text_of("ts")?,
+        user: text_of("user").unwrap_or_default(),
+        thread_ts: text_of("thread_ts"),
+        latest_reply: text_of("latest_reply"),
+        subtype: subtype_of(value),
+        text: text_of("text").unwrap_or_default(),
+        files: files_of(value),
+    })
+}
+
+/// How many messages a page of `conversations.history` asks for; Slack advises no more than 200.
+const HISTORY_PAGE: &str = "200";
 
 /// Treats an answer that already says the work is done as success, so a repeated reaction or
 /// removal changes nothing and does not fail.
@@ -171,14 +204,32 @@ impl SlackTransport for WebApi {
             .unwrap_or_default())
     }
 
-    /// Not yet spoken to Slack: the door's `conversations.history` is its own task.
+    /// One page of `conversations.history`, read with a GET as `conversations.replies` is. The
+    /// next page's cursor is `response_metadata.next_cursor`, which Slack leaves empty on the last.
     fn history(
         &mut self,
-        _channel: &str,
-        _oldest: &str,
-        _cursor: Option<&str>,
+        channel: &str,
+        oldest: &str,
+        latest: Option<&str>,
+        cursor: Option<&str>,
     ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
-        Err(TransportError::Unavailable("history is not implemented".to_owned()))
+        let mut query = vec![("channel", channel), ("oldest", oldest), ("limit", HISTORY_PAGE)];
+        if let Some(latest) = latest {
+            query.push(("latest", latest));
+        }
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        let value = self.call_get("conversations.history", &query)?;
+        let messages = value["messages"]
+            .as_array()
+            .map(|messages| messages.iter().filter_map(history_message_from).collect())
+            .unwrap_or_default();
+        let next = value["response_metadata"]["next_cursor"]
+            .as_str()
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned);
+        Ok((messages, next))
     }
 
     /// A file at its private URL, with the bot token, reading no more than `max` bytes. An
@@ -203,9 +254,16 @@ impl SlackTransport for WebApi {
         Ok(bytes)
     }
 
-    /// The events the Socket Mode connection has heard since the last call.
+    /// The events the Socket Mode connection has heard since the last call. Whatever else it
+    /// heard meanwhile is dropped: the door's loop reads `take_heard` instead.
     fn take_events(&mut self) -> Vec<Event> {
-        self.events.try_iter().collect()
+        self.take_heard()
+            .into_iter()
+            .filter_map(|heard| match heard {
+                Heard::Event(event) => Some(event),
+                Heard::Connected | Heard::Lost(_) => None,
+            })
+            .collect()
     }
 }
 
@@ -238,6 +296,15 @@ mod tests {
 
     /// Serves one request on a loopback port, recording its request line, and answers with `body`.
     fn one_answer(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        one_reply("200 OK", "", body)
+    }
+
+    /// `one_answer`, with this status and these extra header lines, each ending `\r\n`.
+    fn one_reply(
+        status: &'static str,
+        headers: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -251,7 +318,7 @@ mod tests {
                 header.clear();
             }
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -271,6 +338,77 @@ mod tests {
         assert!(request_line.starts_with("GET /conversations.replies?"), "{request_line}");
         assert!(request_line.contains("channel=C1"), "{request_line}");
         assert!(request_line.contains("ts=1700000000.000001"), "{request_line}");
+    }
+
+    #[test]
+    fn replies_after_oldest_send_it_in_the_query_and_keep_a_files_subtype() {
+        let (base, server) = one_answer(
+            r#"{"ok":true,"messages":[
+                {"ts":"1700000000.000001","user":"U1","text":"Opening"},
+                {"ts":"1700000200.000001","user":"U1","text":"a shot","subtype":"file_share",
+                 "files":[{"id":"F1","size":10,"url_private":"https://files.slack.com/a.png"}]}]}"#,
+        );
+        let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
+        api.base_url = base;
+        let messages = api.replies("C1", "1700000000.000001", Some("1700000100.000001")).unwrap();
+        let request_line = server.join().unwrap();
+        assert!(request_line.contains("oldest=1700000100.000001"), "{request_line}");
+        assert_eq!(messages[1].subtype.as_deref(), Some("file_share"));
+        assert_eq!(messages[1].files.len(), 1);
+        assert_eq!(messages[0].subtype, None);
+    }
+
+    #[test]
+    fn history_is_read_with_a_get_and_answers_its_messages_and_next_cursor() {
+        let (base, server) = one_answer(
+            r#"{"ok":true,"messages":[
+                {"ts":"1700000300.000001","user":"U1","text":"newest"},
+                {"ts":"1700000200.000001","user":"U1","text":"a thread","thread_ts":"1700000200.000001",
+                 "latest_reply":"1700000400.000001","reply_count":2},
+                {"ts":"1700000100.000001","bot_id":"B1","subtype":"bot_message","text":"from a bot"}],
+             "has_more":true,"response_metadata":{"next_cursor":"bmV4dF90czox"}}"#,
+        );
+        let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
+        api.base_url = base;
+        let latest = Some("1700000500.000001");
+        let (messages, next) =
+            api.history("C1", "1700000000.000000", latest, Some("dXNlcjpV")).unwrap();
+        let request_line = server.join().unwrap();
+        assert!(request_line.starts_with("GET /conversations.history?"), "{request_line}");
+        for part in
+            ["channel=C1", "oldest=1700000000.000000", "latest=1700000500.000001", "cursor=dXNlcjpV"]
+        {
+            assert!(request_line.contains(part), "{part} not in {request_line}");
+        }
+        assert_eq!(next.as_deref(), Some("bmV4dF90czox"));
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].latest_reply.as_deref(), Some("1700000400.000001"));
+        assert_eq!(messages[1].thread_ts.as_deref(), Some("1700000200.000001"));
+        assert_eq!((messages[2].user.as_str(), messages[2].subtype.as_deref()), ("", Some("bot_message")));
+    }
+
+    #[test]
+    fn the_last_page_of_history_has_no_next_cursor() {
+        let (base, server) = one_answer(
+            r#"{"ok":true,"messages":[],"has_more":false,"response_metadata":{"next_cursor":""}}"#,
+        );
+        let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
+        api.base_url = base;
+        assert_eq!(api.history("C1", "1700000000.000000", None, None).unwrap(), (Vec::new(), None));
+        let request_line = server.join().unwrap();
+        assert!(!request_line.contains("cursor="), "{request_line}");
+        assert!(!request_line.contains("latest="), "{request_line}");
+    }
+
+    #[test]
+    fn a_throttled_history_read_is_rate_limited_with_slacks_retry_after() {
+        let (base, server) =
+            one_reply("429 Too Many Requests", "Retry-After: 30\r\n", r#"{"ok":false,"error":"ratelimited"}"#);
+        let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
+        api.base_url = base;
+        let error = api.history("C1", "1700000000.000000", None, None).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error, TransportError::RateLimited { retry_after_secs: 30 });
     }
 
     /// Serves one request on a loopback port with `body` as `content_type`, and records the

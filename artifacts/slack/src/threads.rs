@@ -452,6 +452,7 @@ mod tests {
             channel: &str,
             _: &str,
             _: Option<&str>,
+            _: Option<&str>,
         ) -> Result<(Vec<crate::HistoryMessage>, Option<String>), TransportError> {
             panic!("read history of {channel:?}")
         }

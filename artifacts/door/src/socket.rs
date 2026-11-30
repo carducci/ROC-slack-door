@@ -5,7 +5,7 @@
 
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use roc_slack_door::{Event, SlackFile};
 use serde_json::{json, Value};
@@ -14,15 +14,30 @@ use tungstenite::Message;
 const OPEN_URL: &str = "https://slack.com/api/apps.connections.open";
 const MAX_BACKOFF_SECS: u64 = 60;
 
-/// Keeps a Socket Mode connection open for the life of the process, sending each event heard
-/// to `events`. It never returns; a failed connection is retried after `backoff`.
-pub fn run(app_token: &str, events: &Sender<Event>) -> ! {
+/// What Socket Mode tells the main loop, in the order it happened, so an event is never taken
+/// before the `hello` that preceded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// A connection said `hello`: it works, and what was said while the door was away can be read.
+    Connected,
+    /// The connection dropped, or a connection could not be opened, at this time.
+    Lost(SystemTime),
+    /// An event Slack delivered.
+    Event(Event),
+}
+
+/// Keeps a Socket Mode connection open for the life of the process, sending each `hello`, each
+/// lost connection and each event heard to `heard`. It never returns; a failed connection is
+/// retried after `backoff`.
+pub fn run(app_token: &str, heard: &Sender<Heard>) -> ! {
     let mut attempt = 0;
     loop {
-        match connect_and_listen(app_token, events, &mut attempt) {
+        match connect_and_listen(app_token, heard, &mut attempt) {
             Ok(()) => eprintln!("roc-slack-door: Slack asked the door to reconnect"),
             Err(why) => eprintln!("roc-slack-door: connection lost: {why}"),
         }
+        // The receiver is gone only when the door is stopping; nothing to do then.
+        let _ = heard.send(Heard::Lost(SystemTime::now()));
         thread::sleep(backoff(attempt));
         attempt = attempt.saturating_add(1);
     }
@@ -38,7 +53,7 @@ pub fn backoff(attempt: u32) -> Duration {
 /// `hello` arrives, so a connection that worked does not inherit the backoff of earlier failures.
 fn connect_and_listen(
     app_token: &str,
-    events: &Sender<Event>,
+    heard: &Sender<Heard>,
     attempt: &mut u32,
 ) -> Result<(), String> {
     let url = open_url(app_token)?;
@@ -58,12 +73,15 @@ fn connect_and_listen(
                 .map_err(|e| format!("acknowledge failed: {e}"))?;
         }
         match envelope["type"].as_str() {
-            Some("hello") => *attempt = 0,
+            Some("hello") => {
+                *attempt = 0;
+                // The receiver is gone only when the door is stopping; nothing to do then.
+                let _ = heard.send(Heard::Connected);
+            }
             Some("disconnect") => return Ok(()),
             Some("events_api") => {
                 if let Some(event) = event_from(&envelope["payload"]) {
-                    // The receiver is gone only when the door is stopping; nothing to do then.
-                    let _ = events.send(event);
+                    let _ = heard.send(Heard::Event(event));
                 }
             }
             _ => {}
@@ -129,7 +147,7 @@ fn event_from(payload: &Value) -> Option<Event> {
 /// The files a message event carries, one entry per file. A file Slack cannot serve has no
 /// private URL and keeps an empty one, to be refused as `file-unavailable`; an unreported size
 /// is zero.
-fn files_of(event: &Value) -> Vec<SlackFile> {
+pub(crate) fn files_of(event: &Value) -> Vec<SlackFile> {
     let Some(files) = event["files"].as_array() else {
         return Vec::new();
     };
