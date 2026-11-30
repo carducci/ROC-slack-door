@@ -129,7 +129,7 @@ fn event_from(payload: &Value) -> Option<Event> {
 /// The files a message event carries, one entry per file. A file Slack cannot serve has no
 /// private URL and keeps an empty one, to be refused as `file-unavailable`; an unreported size
 /// is zero.
-fn files_of(event: &Value) -> Vec<SlackFile> {
+pub(crate) fn files_of(event: &Value) -> Vec<SlackFile> {
     let Some(files) = event["files"].as_array() else {
         return Vec::new();
     };
