@@ -26,7 +26,7 @@ mod sniff;
 mod threads;
 
 pub use catch_up::catch_up;
-pub use conversation::{to_json, Entry};
+pub use conversation::{to_json, utc, Entry};
 pub use files::{FileEntry, Files};
 pub use inbox::{Delivery, Inbox};
 pub use intake::{

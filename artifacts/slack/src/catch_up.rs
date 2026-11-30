@@ -68,10 +68,10 @@ pub fn catch_up<T: SlackTransport>(
             // The watermark stays at the last message delivered until the next connection's
             // catch-up reads on from it.
             inbox.hold_watermark(&channel, true);
-            eprintln!("the catch-up of {channel} stopped: {why}");
+            eprintln!("roc-slack-door: the catch-up of {channel} stopped: {why}");
         }
         if let Err(e) = inbox.save_watermarks() {
-            eprintln!("the watermark of {channel} could not be saved: {e}");
+            eprintln!("roc-slack-door: the watermark of {channel} could not be saved: {e}");
         }
     }
     deliveries

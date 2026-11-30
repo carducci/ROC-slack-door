@@ -30,9 +30,11 @@ fn unix_now() -> u64 {
 
 /// Takes in what Socket Mode heard, in order, at `now` (Unix seconds), and returns what it
 /// delivers: on each `hello`, the catch-up of what was said while the door was away, before
-/// anything heard after it; each event as the inbox decides.
+/// anything heard after it; each event as the inbox decides. `link` is told each `hello` and
+/// each lost connection.
 fn take_in<T: SlackTransport>(
     heard: Vec<Heard>,
+    link: &serve::Link,
     inbox: &mut Inbox,
     threads: &mut Threads<T>,
     now: u64,
@@ -40,8 +42,11 @@ fn take_in<T: SlackTransport>(
     let mut deliveries = Vec::new();
     for heard in heard {
         match heard {
-            Heard::Connected => deliveries.extend(catch_up(inbox, threads, now)),
-            Heard::Lost(_) => {}
+            Heard::Connected => {
+                link.hello();
+                deliveries.extend(catch_up(inbox, threads, now));
+            }
+            Heard::Lost(at) => link.lost(at),
             Heard::Event(event) => match inbox.deliver_to(event, threads) {
                 Ok(delivery) => deliveries.extend(delivery),
                 Err(e) => eprintln!("roc-slack-door: the inbox could not record an event: {e}"),
@@ -133,7 +138,9 @@ fn run(config: Config) -> ExitCode {
     let declared = config.channels.iter().map(|c| c.name.clone()).collect();
     let spaces = config.state_dir.join("spaces");
     let intray = serve::intray(spaces.clone());
-    let kernel = Arc::new(serve::kernel(Arc::clone(&threads), spaces, declared));
+    // Away from Slack from the start until the first `hello`.
+    let link = serve::Link::starting(SystemTime::now(), SystemTime::now);
+    let kernel = Arc::new(serve::kernel_with(Arc::clone(&threads), spaces, declared, link.clone()));
     let socket_path = config.state_dir.join("door.sock");
     println!("roc-slack-door: serving {}", socket_path.display());
     let serving = Arc::clone(&kernel);
@@ -156,7 +163,7 @@ fn run(config: Config) -> ExitCode {
                 }
             };
             let heard = threads.transport_mut().take_heard();
-            take_in(heard, &mut inbox, &mut *threads, unix_now())
+            take_in(heard, &link, &mut inbox, &mut *threads, unix_now())
         };
         if let Err(e) = inbox.save_watermarks() {
             eprintln!("roc-slack-door: the watermarks could not be saved: {e}");
@@ -195,9 +202,26 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_connection_and_a_hello_are_told_to_the_link() {
+        let (mut inbox, mut threads) = door("link");
+        let now = Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(BEFORE)));
+        let clock = Arc::clone(&now);
+        let link = serve::Link::starting(UNIX_EPOCH, move || *clock.lock().unwrap());
+        take_in(vec![Heard::Connected], &link, &mut inbox, &mut threads, BEFORE);
+        assert_eq!(link.away_since(), None);
+        let dropped = UNIX_EPOCH + Duration::from_secs(BEFORE + 60);
+        take_in(vec![Heard::Lost(dropped)], &link, &mut inbox, &mut threads, BEFORE + 60);
+        *now.lock().unwrap() = dropped + serve::AWAY_GRACE;
+        assert_eq!(link.away_since(), Some(dropped));
+        take_in(vec![Heard::Connected], &link, &mut inbox, &mut threads, BEFORE + 180);
+        assert_eq!(link.away_since(), None);
+    }
+
+    #[test]
     fn a_hello_catches_up_before_an_event_heard_after_it_is_taken_in() {
         let (mut inbox, mut threads) = door("order");
-        take_in(vec![Heard::Connected], &mut inbox, &mut threads, BEFORE);
+        let link = serve::Link::connected();
+        take_in(vec![Heard::Connected], &link, &mut inbox, &mut threads, BEFORE);
         let missed = HistoryMessage {
             ts: format!("{}.000100", BEFORE + 3600),
             user: "U1".to_owned(),
@@ -222,7 +246,7 @@ mod tests {
             Heard::Connected,
             Heard::Event(live),
         ];
-        let delivered = take_in(heard, &mut inbox, &mut threads, BEFORE + 7300);
+        let delivered = take_in(heard, &link, &mut inbox, &mut threads, BEFORE + 7300);
         let texts: Vec<&str> = delivered.iter().map(text).collect();
         assert_eq!(texts, ["said while the door was away", "heard after the hello"]);
     }
