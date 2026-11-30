@@ -17,6 +17,6 @@
 
 ## 3. Vectors, the deploy and the archive
 
-- [ ] 3.1 Vectors in `openspec/vectors.json` for the scenarios of the four new requirements and the new at-most-once scenario, with runner steps in `artifacts/slack/tests/vectors.rs` such as "the door is away from TIME", "the door connects at TIME", "USER posts TEXT at TIME while the door is away" and "the next history read is rate-limited" (What was said while the door was away lands when it comes back)
+- [x] 3.1 Vectors in `openspec/vectors.json` for the scenarios of the four new requirements and the new at-most-once scenario, with runner steps in `artifacts/slack/tests/vectors.rs` such as "the door is away from TIME", "the door connects at TIME", "USER posts TEXT at TIME while the door is away" and "the next history read is rate-limited" (What was said while the door was away lands when it comes back)
 - [ ] 3.2 Human, Michael on Tamariz after the change merges: rebuild and restart the door (`cargo build --release` in `~/src/ROC-slack-door`, then `systemctl --user restart roc-slack-door`), then check it. Stop the door's network for 3 minutes and see the tick log `inbox unreadable`; post in `#gonk-chat`; bring the network back and see the message reach Dax
 - [ ] 3.3 Archive the change into `openspec/specs/inbox/spec.md`

@@ -1,8 +1,9 @@
 //! Runs every scenario vector in `openspec/vectors.json` against the library and its fake.
 //!
 //! A vector is a list of steps, run in order against a fresh door. A step either acts (`write`,
-//! `read`, `react`, `feed`, `accept`, `serve`, `fail_next`, `restart`) or checks (`inbox`, `posts`,
-//! `reactions`, `downloads`, `stored`, `describe`). An `expect` is the outcome a call should have: `"ok"`, a refusal's code such as
+//! `read`, `react`, `feed`, `accept`, `serve`, `fail_next`, `restart`, `restart_inbox`, `say`,
+//! `connect`, `rate_limit_read`) or checks (`inbox`, `posts`, `reactions`, `downloads`, `stored`,
+//! `describe`, `watermark`, `history_reads_from`). A time is written `2026-11-29T13:16:00Z`. An `expect` is the outcome a call should have: `"ok"`, a refusal's code such as
 //! `"bad-key"`, or `"unavailable"` / `"unavailable:<seconds>"`. In an expected message or
 //! delivery only the fields written are compared; `"$root"` stands for the opening message's
 //! timestamp the vector has seen. A vector for a scenario the library cannot reach (it reads
@@ -13,8 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use roc_slack_door::{
-    descriptions, scope, to_json, Accepts, Delivery, Event, FakeSlack, Inbox, SlackFile,
-    SlackTransport, ThreadError, Threads, TransportError, POST, READ, REACT,
+    catch_up, descriptions, scope, to_json, utc, Accepts, Delivery, Event, FakeSlack,
+    HistoryMessage, Inbox, SlackFile, SlackTransport, ThreadError, Threads, TransportError, POST,
+    READ, REACT,
 };
 use ikigai_core::Capability;
 use serde_json::{json, Value};
@@ -28,7 +30,7 @@ const OTHER_NAME: &str = "fixme";
 const OTHER_CHANNEL: &str = "C2";
 /// How many vectors are for scenarios that read the door's configuration or its kernel, which
 /// the door's own tests cover.
-const DOOR_ONLY: usize = 14;
+const DOOR_ONLY: usize = 16;
 /// The bytes a vector's `serve` names: a PNG screenshot, and a Windows executable.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR a screenshot";
 const EXE: &[u8] = b"MZ\x90\0\x03\0\0\0 a Windows executable";
@@ -64,6 +66,8 @@ struct World {
     root: Option<String>,
     /// How many events the vector has fed, to number them.
     fed: usize,
+    /// What the catch-ups of `connect` steps delivered since the last `inbox` step.
+    caught: Vec<Value>,
 }
 
 impl World {
@@ -74,11 +78,18 @@ impl World {
             inbox: Inbox::open_channels(dir, BOT, &speakers()).unwrap(),
             root: None,
             fed: 0,
+            caught: Vec::new(),
         }
     }
 
     fn restart(&mut self) {
         self.threads = Threads::open_channels(&self.dir, &channels(), FakeSlack::new()).unwrap();
+        self.restart_inbox();
+    }
+
+    /// Opens the inbox again from what it saved, as a door that stopped would; Slack keeps what
+    /// it holds.
+    fn restart_inbox(&mut self) {
         self.inbox = Inbox::open_channels(&self.dir, BOT, &speakers()).unwrap();
     }
 
@@ -181,6 +192,24 @@ fn delivery_json(channel: &str, delivery: &Delivery) -> Value {
     json
 }
 
+/// A time a vector writes, `2026-11-29T13:16:00Z`, in Unix seconds.
+fn secs_of(time: &str) -> u64 {
+    let n = |range: std::ops::Range<usize>| -> i64 { time[range].parse().expect("a time is YYYY-MM-DDTHH:MM:SSZ") };
+    // Days from the civil date, as Howard Hinnant's `days_from_civil` counts them.
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + d - 1;
+    let days = era * 146_097 + doe - 719_468;
+    (days * 86_400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19)) as u64
+}
+
+/// The Slack timestamp of a message said at a time a vector writes.
+fn ts_of(time: &str) -> String {
+    format!("{}.000100", secs_of(time))
+}
+
 /// How many objects the store holds: the files under `dir`, at any depth.
 fn stored_objects(dir: &Path) -> usize {
     fs::read_dir(dir)
@@ -202,6 +231,9 @@ fn run_step(world: &mut World, step: &Value) -> Result<(), String> {
             let key = args["key"].as_str().unwrap();
             let text = args["text"].as_str().unwrap();
             let channel = args.get("channel").and_then(Value::as_str);
+            if let Some(at) = args.get("at").and_then(Value::as_str) {
+                world.threads.transport_mut().answer_next_post(&ts_of(at));
+            }
             let was_open = match channel {
                 Some(name) => world.threads.exists_in(&Capability::root(), name, key).unwrap_or(false),
                 None => world.threads.exists(&Capability::root(), key).unwrap_or(false),
@@ -282,7 +314,10 @@ fn run_step(world: &mut World, step: &Value) -> Result<(), String> {
                         .and_then(Value::as_str)
                         .map_or_else(|| CHANNEL.to_owned(), id_named),
                     user: message["user"].as_str().unwrap_or_default().to_owned(),
-                    ts: format!("1700000{:03}.000001", 100 + n),
+                    ts: match message.get("at").and_then(Value::as_str) {
+                        Some(at) => ts_of(at),
+                        None => format!("1700000{:03}.000001", 100 + n),
+                    },
                     thread,
                     text: message["text"].as_str().unwrap_or_default().to_owned(),
                     files: message
@@ -312,7 +347,7 @@ fn run_step(world: &mut World, step: &Value) -> Result<(), String> {
         }
         "inbox" => {
             let events = world.threads.transport_mut().take_events();
-            let mut deliveries = Vec::new();
+            let mut deliveries = std::mem::take(&mut world.caught);
             for event in events {
                 if let Some((channel, delivery)) = world
                     .inbox
@@ -376,6 +411,66 @@ fn run_step(world: &mut World, step: &Value) -> Result<(), String> {
         "restart" => {
             world.restart();
             Ok(())
+        }
+        // The door stops before it saves its watermarks, and starts again.
+        "restart_inbox" => {
+            world.restart_inbox();
+            Ok(())
+        }
+        // USER posts TEXT at TIME while the door is away: in Slack's history, with no event.
+        // `in` names the door's thread, `thread_at` the time of the message the thread opens at.
+        "say" => {
+            let thread = match (args.get("in"), args.get("thread_at").and_then(Value::as_str)) {
+                (Some(_), _) => world.root.clone(),
+                (None, Some(at)) => Some(ts_of(at)),
+                (None, None) => None,
+            };
+            let message = HistoryMessage {
+                ts: ts_of(args["at"].as_str().ok_or("say: at is a time")?),
+                user: args["user"].as_str().unwrap_or_default().to_owned(),
+                thread_ts: thread,
+                latest_reply: None,
+                subtype: None,
+                text: args["text"].as_str().unwrap_or_default().to_owned(),
+                files: Vec::new(),
+            };
+            let channel = args.get("channel").and_then(Value::as_str).map_or_else(|| CHANNEL.to_owned(), id_named);
+            world.threads.transport_mut().say(&channel, message);
+            Ok(())
+        }
+        // The door connects at TIME: the hello, and the catch-up it runs.
+        "connect" => {
+            let now = secs_of(args.as_str().ok_or("connect: a time")?);
+            for (channel, delivery) in catch_up(&mut world.inbox, &mut world.threads, now) {
+                world.caught.push(delivery_json(&channel, &delivery));
+            }
+            Ok(())
+        }
+        // The read after AFTER more reads answers is rate-limited.
+        "rate_limit_read" => {
+            let after = args["after"].as_u64().unwrap_or(0) as usize;
+            let retry_after = args["retry_after"].as_u64().unwrap_or(1);
+            world.threads.transport_mut().rate_limit_read_after(after, retry_after);
+            Ok(())
+        }
+        "watermark" => {
+            let channel = id_named(args["channel"].as_str().ok_or("watermark: a channel")?);
+            let actual = world.inbox.watermark(&channel).map(utc);
+            match (actual.as_deref(), args["is"].as_str()) {
+                (Some(actual), Some(expected)) if actual == expected => Ok(()),
+                (actual, expected) => Err(format!("watermark of {channel}: expected {expected:?}, got {actual:?}")),
+            }
+        }
+        // No history read reaches back before TIME, and at least one was made.
+        "history_reads_from" => {
+            let from = secs_of(args.as_str().ok_or("history_reads_from: a time")?);
+            let reads = world.threads.transport().history_reads();
+            let secs = |ts: &str| ts.split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            match reads.iter().find(|oldest| secs(oldest) < from) {
+                _ if reads.is_empty() => Err("history_reads_from: no history was read".to_owned()),
+                Some(early) => Err(format!("history was read from {early}, before {from}")),
+                None => Ok(()),
+            }
         }
         "fail_next" => {
             let failure = match args.as_str().unwrap_or_default() {

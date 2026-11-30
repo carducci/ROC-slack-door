@@ -889,6 +889,310 @@
           "door": "a_caller_holding_only_file_read_cannot_post"
         }
       ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:what-was-said-while-the-door-was-away-lands-when-it-comes-back:scenario:david-posts-while-the-door-is-away",
+      "steps": [
+        {
+          "connect": "2026-11-29T13:16:00Z"
+        },
+        {
+          "say": {
+            "user": "U2",
+            "channel": "fixme",
+            "text": "bug: the save button overlaps the footer",
+            "at": "2026-11-29T15:00:00Z"
+          }
+        },
+        {
+          "connect": "2026-11-29T22:12:00Z"
+        },
+        {
+          "inbox": [
+            {
+              "channel": "fixme",
+              "key": "m-1795964400-000100",
+              "user": "U2",
+              "text": "bug: the save button overlaps the footer"
+            }
+          ]
+        },
+        {
+          "watermark": {
+            "channel": "fixme",
+            "is": "2026-11-29T15:00:00Z"
+          }
+        }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:what-was-said-while-the-door-was-away-lands-when-it-comes-back:scenario:a-reply-in-an-older-thread-while-the-door-is-away",
+      "steps": [
+        {
+          "write": {
+            "key": "carducci-54",
+            "text": "Blocked on a token",
+            "at": "2026-11-27T13:00:00Z"
+          },
+          "expect": "ok"
+        },
+        {
+          "connect": "2026-11-29T13:16:00Z"
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "Use the fine-grained token",
+            "at": "2026-11-29T14:00:00Z",
+            "in": "carducci-54"
+          }
+        },
+        {
+          "connect": "2026-11-29T22:12:00Z"
+        },
+        {
+          "inbox": [
+            {
+              "channel": "gonk-chat",
+              "key": "carducci-54",
+              "user": "U1",
+              "text": "Use the fine-grained token"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:each-channel-keeps-a-watermark:scenario:the-first-start-reads-no-past",
+      "steps": [
+        {
+          "say": {
+            "user": "U2",
+            "channel": "fixme",
+            "text": "a year ago",
+            "at": "2025-11-29T12:00:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U2",
+            "channel": "fixme",
+            "text": "in June",
+            "at": "2026-06-01T12:00:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U2",
+            "channel": "fixme",
+            "text": "this morning",
+            "at": "2026-11-29T09:00:00Z"
+          }
+        },
+        {
+          "connect": "2026-11-29T22:12:00Z"
+        },
+        {
+          "inbox": []
+        },
+        {
+          "watermark": {
+            "channel": "fixme",
+            "is": "2026-11-29T22:12:00Z"
+          }
+        }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:each-channel-keeps-a-watermark:scenario:a-door-that-was-off-for-a-month",
+      "steps": [
+        {
+          "connect": "2026-10-30T22:12:00Z"
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "20 days ago",
+            "at": "2026-11-09T22:12:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "10 days ago",
+            "at": "2026-11-19T22:12:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "3 days ago",
+            "at": "2026-11-26T22:12:00Z"
+          }
+        },
+        {
+          "connect": "2026-11-29T22:12:00Z"
+        },
+        {
+          "inbox": [
+            {
+              "channel": "gonk-chat",
+              "text": "3 days ago"
+            }
+          ]
+        },
+        {
+          "history_reads_from": "2026-11-22T22:12:00Z"
+        }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:a-throttled-catch-up-resumes-on-the-next-connection:scenario:slack-throttles-a-catch-up",
+      "steps": [
+        {
+          "connect": "2026-11-29T13:16:00Z"
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "one",
+            "at": "2026-11-29T14:00:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "two",
+            "at": "2026-11-29T14:30:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "three",
+            "at": "2026-11-29T15:00:00Z",
+            "thread_at": "2026-11-29T14:30:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "four",
+            "at": "2026-11-29T15:30:00Z",
+            "thread_at": "2026-11-29T14:30:00Z"
+          }
+        },
+        {
+          "say": {
+            "user": "U1",
+            "text": "five",
+            "at": "2026-11-29T16:00:00Z",
+            "thread_at": "2026-11-29T14:30:00Z"
+          }
+        },
+        {
+          "rate_limit_read": {
+            "after": 1,
+            "retry_after": 30
+          }
+        },
+        {
+          "connect": "2026-11-29T22:12:00Z"
+        },
+        {
+          "inbox": [
+            {
+              "text": "one"
+            },
+            {
+              "text": "two"
+            }
+          ]
+        },
+        {
+          "watermark": {
+            "channel": "gonk-chat",
+            "is": "2026-11-29T14:30:00Z"
+          }
+        },
+        {
+          "connect": "2026-11-29T22:20:00Z"
+        },
+        {
+          "inbox": [
+            {
+              "text": "three"
+            },
+            {
+              "text": "four"
+            },
+            {
+              "text": "five"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:an-inbox-read-says-when-the-door-can-t-reach-slack:scenario:the-machine-is-offline",
+      "door": true,
+      "steps": [
+        {
+          "door": "an_inbox_read_while_the_machine_is_offline_is_refused_naming_since_when"
+        }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:an-inbox-read-says-when-the-door-can-t-reach-slack:scenario:a-short-drop-is-not-reported",
+      "door": true,
+      "steps": [
+        {
+          "door": "a_short_drop_is_not_reported"
+        }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:inbox:requirement:each-slack-event-is-delivered-at-most-once:scenario:a-message-heard-live-and-read-again-by-a-catch-up",
+      "steps": [
+        {
+          "write": {
+            "key": "carducci-54",
+            "text": "Blocked on a token",
+            "at": "2026-11-29T12:00:00Z"
+          },
+          "expect": "ok"
+        },
+        {
+          "connect": "2026-11-29T13:16:00Z"
+        },
+        {
+          "feed": {
+            "message": {
+              "user": "U1",
+              "text": "Which token?",
+              "in": "carducci-54",
+              "at": "2026-11-29T14:00:00Z"
+            }
+          }
+        },
+        {
+          "inbox": [
+            {
+              "key": "carducci-54",
+              "text": "Which token?"
+            }
+          ]
+        },
+        {
+          "restart_inbox": true
+        },
+        {
+          "connect": "2026-11-29T22:12:00Z"
+        },
+        {
+          "inbox": []
+        }
+      ]
     }
   ]
 }
