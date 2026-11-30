@@ -410,8 +410,26 @@ const FAKE_PAGE: usize = 100;
 
 /// A timestamp as numbers, so `9.5` sorts before `10.5`.
 fn ts_key(ts: &str) -> (u64, u64) {
-    let (secs, micros) = ts.split_once('.').unwrap_or((ts, "0"));
-    (secs.parse().unwrap_or(0), micros.parse().unwrap_or(0))
+    parse_ts(ts).unwrap_or((0, 0))
+}
+
+/// A timestamp read as Slack reads it: decimal seconds, so `100.5` is half a second in. `None`
+/// for anything that is not digits, or digits, a dot and digits.
+fn parse_ts(ts: &str) -> Option<(u64, u64)> {
+    let (secs, frac) = ts.split_once('.').unwrap_or((ts, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if secs.is_empty() || !digits(secs) || !digits(frac) || frac.len() > 9 {
+        return None;
+    }
+    let nanos = format!("{frac:0<9}").parse().ok()?;
+    Some((secs.parse().ok()?, nanos))
+}
+
+/// What Slack answers for an `oldest` that is not a timestamp.
+fn check_oldest(oldest: &str) -> Result<(), TransportError> {
+    parse_ts(oldest)
+        .map(|_| ())
+        .ok_or_else(|| TransportError::Rejected("invalid_ts_oldest".to_owned()))
 }
 
 /// An in-memory `SlackTransport`: posts and reactions are recorded, events are fed by the test.
@@ -600,6 +618,9 @@ impl SlackTransport for FakeSlack {
         oldest: Option<&str>,
     ) -> Result<Vec<Message>, TransportError> {
         self.next_read_failure()?;
+        if let Some(o) = oldest {
+            check_oldest(o)?;
+        }
         let mut found: Vec<&Stored> = self
             .history
             .iter()
@@ -621,14 +642,13 @@ impl SlackTransport for FakeSlack {
         cursor: Option<&str>,
     ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
         self.next_read_failure()?;
+        check_oldest(oldest)?;
         // The cursor is the `ts` of the last message read: the next page is what is older.
         let before = match cursor {
             None => None,
-            Some(c) => match c.split_once('.') {
-                Some((s, m)) if s.parse::<u64>().is_ok() && m.parse::<u64>().is_ok() => {
-                    Some(ts_key(c))
-                }
-                _ => return Err(TransportError::Rejected("invalid_cursor".to_owned())),
+            Some(c) => match c.split_once('.').and(parse_ts(c)) {
+                Some(key) => Some(key),
+                None => return Err(TransportError::Rejected("invalid_cursor".to_owned())),
             },
         };
         let mut top: Vec<&Stored> = self
