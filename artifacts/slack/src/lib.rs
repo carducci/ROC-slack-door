@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ikigai_core::{Capability, ContentId};
 
+mod catch_up;
 mod conversation;
 mod files;
 mod inbox;
@@ -24,6 +25,7 @@ mod seen;
 mod sniff;
 mod threads;
 
+pub use catch_up::catch_up;
 pub use conversation::{to_json, Entry};
 pub use files::{FileEntry, Files};
 pub use inbox::{Delivery, Inbox};
