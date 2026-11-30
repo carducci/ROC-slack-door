@@ -307,7 +307,7 @@ impl<T: SlackTransport> Threads<T> {
             .ok_or(ThreadError::Refused(Refusal::NoThread))?;
         let messages = self
             .transport
-            .replies(&thread.channel, &thread.ts)
+            .replies(&thread.channel, &thread.ts, None)
             .map_err(from_transport)?;
         Ok(messages.iter().map(Entry::from).collect())
     }
@@ -438,8 +438,22 @@ mod tests {
             panic!("reacted in {channel:?}")
         }
 
-        fn replies(&mut self, channel: &str, _: &str) -> Result<Vec<crate::Message>, TransportError> {
+        fn replies(
+            &mut self,
+            channel: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Vec<crate::Message>, TransportError> {
             panic!("read replies in {channel:?}")
+        }
+
+        fn history(
+            &mut self,
+            channel: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<(Vec<crate::HistoryMessage>, Option<String>), TransportError> {
+            panic!("read history of {channel:?}")
         }
 
         fn download(&mut self, url: &str, _: u64) -> Result<Vec<u8>, TransportError> {
