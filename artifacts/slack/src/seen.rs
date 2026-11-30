@@ -1,7 +1,7 @@
 //! The watermarks: for each declared channel, the newest message time the door has heard live or
 //! read in a catch-up, kept in `seen.tsv` in the state directory as the channel's Slack id, a tab
 //! and the time. A catch-up reads what came after it. A catch-up that stopped with older messages
-//! unread adds a tab and its resume point: the next one reads history from before that time.
+//! unread adds its resume point, as two more tab-separated times (see [`Resume`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,12 +21,22 @@ pub const MAX_CATCH_UP_SECS: u64 = 7 * 24 * 60 * 60;
 pub(crate) struct Seen {
     state_dir: PathBuf,
     marks: BTreeMap<String, String>,
-    /// The resume points, by channel id: the `latest` the next catch-up reads history before.
-    resume: BTreeMap<String, String>,
+    /// The resume points, by channel id.
+    resume: BTreeMap<String, Resume>,
     moved: bool,
     /// The channels whose last catch-up stopped before it was done. Their watermarks stay where
     /// the catch-up left them, so the next one reads what it missed.
     held: BTreeSet<String>,
+}
+
+/// Where a catch-up that stopped with older messages unread left a channel: what was said after
+/// the watermark and before `from` is unread, and the top-level messages from `from` to `top` were
+/// read and decided on. The next catch-up reads history before `from` (Slack's `latest`), and once
+/// that reaches the watermark, the watermark moves to `top`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resume {
+    pub(crate) from: String,
+    pub(crate) top: String,
 }
 
 /// `secs` as a Slack timestamp: `1700000000.000000`.
@@ -52,12 +62,13 @@ impl Seen {
                 [channel, ts, ref rest @ ..]
                     if !channel.is_empty()
                         && is_slack_ts(ts)
-                        && rest.len() <= 1
+                        && (rest.is_empty() || rest.len() == 2)
                         && rest.iter().all(|r| is_slack_ts(r)) =>
                 {
                     marks.insert(channel.to_owned(), ts.to_owned());
-                    if let [from] = rest {
-                        resume.insert(channel.to_owned(), (*from).to_owned());
+                    if let [from, top] = rest {
+                        let point = Resume { from: (*from).to_owned(), top: (*top).to_owned() };
+                        resume.insert(channel.to_owned(), point);
                     }
                 }
                 _ => {
@@ -83,18 +94,18 @@ impl Seen {
     }
 
     /// The resume point of `channel`, when its last catch-up left older messages unread.
-    pub(crate) fn resume_point(&self, channel: &str) -> Option<&str> {
-        self.resume.get(channel).map(String::as_str)
+    pub(crate) fn resume_point(&self, channel: &str) -> Option<&Resume> {
+        self.resume.get(channel)
     }
 
     /// Sets or clears the resume point of `channel`. It is saved with the watermarks, and only
     /// for a channel that has a watermark.
-    pub(crate) fn set_resume_point(&mut self, channel: &str, from: Option<&str>) {
-        if self.resume.get(channel).map(String::as_str) == from {
+    pub(crate) fn set_resume_point(&mut self, channel: &str, point: Option<Resume>) {
+        if self.resume.get(channel) == point.as_ref() {
             return;
         }
-        match from {
-            Some(from) => self.resume.insert(channel.to_owned(), from.to_owned()),
+        match point {
+            Some(point) => self.resume.insert(channel.to_owned(), point),
             None => self.resume.remove(channel),
         };
         self.moved = true;
@@ -132,7 +143,7 @@ impl Seen {
         let mut file = fs::File::create(&tmp)?;
         for (channel, ts) in &self.marks {
             match self.resume.get(channel) {
-                Some(from) => writeln!(file, "{channel}\t{ts}\t{from}")?,
+                Some(Resume { from, top }) => writeln!(file, "{channel}\t{ts}\t{from}\t{top}")?,
                 None => writeln!(file, "{channel}\t{ts}")?,
             }
         }

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::conversation::utc;
 use crate::intake::{self, Accepts};
-use crate::seen::{ts_at, Seen, MAX_CATCH_UP_SECS};
+use crate::seen::{ts_at, Resume, Seen, MAX_CATCH_UP_SECS};
 use crate::{check_key, is_slack_ts, Event, Files, Objects, SlackTransport, Threads};
 
 /// The file in the state directory that lists the ids of events already delivered, and the
@@ -205,13 +205,18 @@ impl Inbox {
 
     /// The resume point of `channel` (a Slack id), when its last catch-up stopped with older
     /// messages unread: the next catch-up reads history from before it.
-    pub fn resume_point(&self, channel: &str) -> Option<&str> {
+    pub(crate) fn resume_point(&self, channel: &str) -> Option<&Resume> {
         self.seen.resume_point(channel)
     }
 
     /// Sets or clears the resume point of `channel`, saved with the watermarks.
-    pub(crate) fn set_resume_point(&mut self, channel: &str, from: Option<&str>) {
-        self.seen.set_resume_point(channel, from);
+    pub(crate) fn set_resume_point(&mut self, channel: &str, point: Option<Resume>) {
+        self.seen.set_resume_point(channel, point);
+    }
+
+    /// Raises the watermark of `channel` to `ts` unless it is held, as a message decided on does.
+    pub(crate) fn raise_watermark(&mut self, channel: &str, ts: &str) {
+        self.seen.raise(channel, ts);
     }
 
     /// Saves the watermarks that moved since the last save, after a batch of deliveries.
@@ -1044,7 +1049,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("seen.tsv"), "C1 1700000000.000001\n").unwrap();
         assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
-        fs::write(dir.join("seen.tsv"), "C1\t1700000000.000001\tsoon\n").unwrap();
+        fs::write(dir.join("seen.tsv"), "C1\t1700000000.000001\t1700000300.000001\n").unwrap();
+        assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
+        fs::write(dir.join("seen.tsv"), "C1\t1700000000.000001\t1700000300.000001\tsoon\n").unwrap();
         assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
     }
 
@@ -1053,12 +1060,14 @@ mod tests {
         let dir = scratch("watermark-resume");
         let mut first = inbox(&dir);
         first.catch_up_from(CHANNEL, 1_700_000_000).unwrap();
-        first.set_resume_point(CHANNEL, Some("1700000300.000001"));
+        let point =
+            Resume { from: "1700000300.000001".to_owned(), top: "1700000900.000001".to_owned() };
+        first.set_resume_point(CHANNEL, Some(point.clone()));
         first.save_watermarks().unwrap();
-        let line = "C1\t1700000000.000000\t1700000300.000001\n";
+        let line = "C1\t1700000000.000000\t1700000300.000001\t1700000900.000001\n";
         assert_eq!(fs::read_to_string(dir.join("seen.tsv")).unwrap(), line);
         let mut second = inbox(&dir);
-        assert_eq!(second.resume_point(CHANNEL), Some("1700000300.000001"));
+        assert_eq!(second.resume_point(CHANNEL), Some(&point));
         second.set_resume_point(CHANNEL, None);
         second.save_watermarks().unwrap();
         assert_eq!(inbox(&dir).resume_point(CHANNEL), None);
