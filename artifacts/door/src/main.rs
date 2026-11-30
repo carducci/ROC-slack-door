@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod config;
 #[cfg(test)]
@@ -17,10 +17,39 @@ mod socket;
 mod web_api;
 
 use config::Config;
-use roc_slack_door::{Inbox, SlackTransport, Threads};
+use roc_slack_door::{catch_up, Delivery, Inbox, SlackTransport, Threads};
+use socket::Heard;
 
 /// How often the inbox loop takes what Socket Mode has heard.
 const POLL: Duration = Duration::from_millis(200);
+
+/// The time now, in Unix seconds.
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+/// Takes in what Socket Mode heard, in order, at `now` (Unix seconds), and returns what it
+/// delivers: on each `hello`, the catch-up of what was said while the door was away, before
+/// anything heard after it; each event as the inbox decides.
+fn take_in<T: SlackTransport>(
+    heard: Vec<Heard>,
+    inbox: &mut Inbox,
+    threads: &mut Threads<T>,
+    now: u64,
+) -> Vec<(String, Delivery)> {
+    let mut deliveries = Vec::new();
+    for heard in heard {
+        match heard {
+            Heard::Connected => deliveries.extend(catch_up(inbox, threads, now)),
+            Heard::Lost(_) => {}
+            Heard::Event(event) => match inbox.deliver_to(event, threads) {
+                Ok(delivery) => deliveries.extend(delivery),
+                Err(e) => eprintln!("roc-slack-door: the inbox could not record an event: {e}"),
+            },
+        }
+    }
+    deliveries
+}
 
 fn main() -> ExitCode {
     // The one argument is the host's configuration file: `roc-slack-door --config PATH`.
@@ -126,17 +155,8 @@ fn run(config: Config) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let events = threads.transport_mut().take_events();
-            events
-                .into_iter()
-                .filter_map(|event| match inbox.deliver_to(event, &mut *threads) {
-                    Ok(delivery) => delivery,
-                    Err(e) => {
-                        eprintln!("roc-slack-door: the inbox could not record an event: {e}");
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
+            let heard = threads.transport_mut().take_heard();
+            take_in(heard, &mut inbox, &mut *threads, unix_now())
         };
         if let Err(e) = inbox.save_watermarks() {
             eprintln!("roc-slack-door: the watermarks could not be saved: {e}");
@@ -147,5 +167,63 @@ fn run(config: Config) -> ExitCode {
             }
         }
         thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roc_slack_door::{Event, FakeSlack, HistoryMessage};
+
+    /// 2026-11-29T13:16:00Z.
+    const BEFORE: u64 = 1_795_958_160;
+
+    fn door(name: &str) -> (Inbox, Threads<FakeSlack>) {
+        let dir = std::env::temp_dir().join(format!("roc-door-take-in-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let named = [("gonk-chat".to_owned(), "C1".to_owned())];
+        let threads = Threads::open_channels(&dir, &named, FakeSlack::new()).unwrap();
+        let speaking = [("gonk-chat".to_owned(), "C1".to_owned(), vec!["U1".to_owned()])];
+        (Inbox::open_channels(&dir, "", &speaking).unwrap(), threads)
+    }
+
+    fn text(delivery: &(String, Delivery)) -> &str {
+        match &delivery.1 {
+            Delivery::Message { text, .. } => text,
+            Delivery::Reaction { name, .. } => name,
+        }
+    }
+
+    #[test]
+    fn a_hello_catches_up_before_an_event_heard_after_it_is_taken_in() {
+        let (mut inbox, mut threads) = door("order");
+        take_in(vec![Heard::Connected], &mut inbox, &mut threads, BEFORE);
+        let missed = HistoryMessage {
+            ts: format!("{}.000100", BEFORE + 3600),
+            user: "U1".to_owned(),
+            thread_ts: None,
+            latest_reply: None,
+            subtype: None,
+            text: "said while the door was away".to_owned(),
+            files: Vec::new(),
+        };
+        threads.transport_mut().say("C1", missed);
+        let live = Event::Message {
+            id: "Ev1".to_owned(),
+            channel: "C1".to_owned(),
+            user: "U1".to_owned(),
+            ts: format!("{}.000100", BEFORE + 7200),
+            thread: None,
+            text: "heard after the hello".to_owned(),
+            files: Vec::new(),
+        };
+        let heard = vec![
+            Heard::Lost(UNIX_EPOCH + Duration::from_secs(BEFORE + 60)),
+            Heard::Connected,
+            Heard::Event(live),
+        ];
+        let delivered = take_in(heard, &mut inbox, &mut threads, BEFORE + 7300);
+        let texts: Vec<&str> = delivered.iter().map(text).collect();
+        assert_eq!(texts, ["said while the door was away", "heard after the hello"]);
     }
 }

@@ -9,27 +9,33 @@ use std::time::Duration;
 use roc_slack_door::{Event, HistoryMessage, Message, SlackTransport, TransportError};
 use serde_json::{json, Value};
 
-use crate::socket::files_of;
+use crate::socket::{files_of, Heard};
 
 const BASE_URL: &str = "https://slack.com/api";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The Web API, speaking as the door's bot, and the events its Socket Mode connection sends.
+/// The Web API, speaking as the door's bot, and what its Socket Mode connection hears.
 pub struct WebApi {
     agent: ureq::Agent,
     base_url: String,
     token: String,
-    events: Receiver<Event>,
+    heard: Receiver<Heard>,
 }
 
 impl WebApi {
-    pub fn new(bot_token: &str, events: Receiver<Event>) -> Self {
+    pub fn new(bot_token: &str, heard: Receiver<Heard>) -> Self {
         WebApi {
             agent: ureq::AgentBuilder::new().timeout(TIMEOUT).build(),
             base_url: BASE_URL.to_owned(),
             token: bot_token.to_owned(),
-            events,
+            heard,
         }
+    }
+
+    /// What the Socket Mode connection has heard since the last call, in order: each `hello`,
+    /// each lost connection and each event.
+    pub fn take_heard(&mut self) -> Vec<Heard> {
+        self.heard.try_iter().collect()
     }
 
     /// One Web API method. Slack answers HTTP 200 with `ok`; a false `ok` is a refusal with the
@@ -244,9 +250,16 @@ impl SlackTransport for WebApi {
         Ok(bytes)
     }
 
-    /// The events the Socket Mode connection has heard since the last call.
+    /// The events the Socket Mode connection has heard since the last call. Whatever else it
+    /// heard meanwhile is dropped: the door's loop reads `take_heard` instead.
     fn take_events(&mut self) -> Vec<Event> {
-        self.events.try_iter().collect()
+        self.take_heard()
+            .into_iter()
+            .filter_map(|heard| match heard {
+                Heard::Event(event) => Some(event),
+                Heard::Connected | Heard::Lost(_) => None,
+            })
+            .collect()
     }
 }
 

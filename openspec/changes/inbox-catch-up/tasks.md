@@ -12,7 +12,7 @@
 ## 2. Running it in the door (`door`)
 
 - [x] 2.1 Implement `history`, and `replies`'s `oldest`, in `artifacts/door/src/web_api.rs` as GETs with `next_cursor` paging, and `RateLimited` from a 429's `Retry-After`; tests against a one-answer server, as the existing `replies` test does (What was said while the door was away lands when it comes back)
-- [ ] 2.2 Have `socket.rs` send the main loop `Connected` on each `hello` and `Lost(time)` on a dropped connection or a failed open (a second channel beside the events, or one enum); in `main.rs`, run the catch-up on `Connected` under the thread-map lock, and write its deliveries through the intray as live ones are (What was said while the door was away lands when it comes back)
+- [x] 2.2 Have `socket.rs` send the main loop `Connected` on each `hello` and `Lost(time)` on a dropped connection or a failed open (a second channel beside the events, or one enum); in `main.rs`, run the catch-up on `Connected` under the thread-map lock, and write its deliveries through the intray as live ones are (What was said while the door was away lands when it comes back)
 - [ ] 2.3 Keep `away_since` (the start time until the first `hello`), and in `serve.rs` refuse a Source of `urn:slack:channel:{name}:inbox` as `Error::Unavailable` beginning `slack-disconnected: ` and naming `away_since` in UTC once the door has been away for 120 seconds; a Delete still works; door tests for both scenarios, with an injected clock (An inbox read says when the door can't reach Slack)
 
 ## 3. Vectors, the deploy and the archive
