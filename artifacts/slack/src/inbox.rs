@@ -203,6 +203,17 @@ impl Inbox {
         self.seen.hold(channel, held);
     }
 
+    /// The resume point of `channel` (a Slack id), when its last catch-up stopped with older
+    /// messages unread: the next catch-up reads history from before it.
+    pub fn resume_point(&self, channel: &str) -> Option<&str> {
+        self.seen.resume_point(channel)
+    }
+
+    /// Sets or clears the resume point of `channel`, saved with the watermarks.
+    pub(crate) fn set_resume_point(&mut self, channel: &str, from: Option<&str>) {
+        self.seen.set_resume_point(channel, from);
+    }
+
     /// Saves the watermarks that moved since the last save, after a batch of deliveries.
     pub fn save_watermarks(&mut self) -> io::Result<()> {
         self.seen.save()
@@ -1033,5 +1044,24 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("seen.tsv"), "C1 1700000000.000001\n").unwrap();
         assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
+        fs::write(dir.join("seen.tsv"), "C1\t1700000000.000001\tsoon\n").unwrap();
+        assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
+    }
+
+    #[test]
+    fn a_resume_point_is_saved_beside_the_watermark_and_cleared() {
+        let dir = scratch("watermark-resume");
+        let mut first = inbox(&dir);
+        first.catch_up_from(CHANNEL, 1_700_000_000).unwrap();
+        first.set_resume_point(CHANNEL, Some("1700000300.000001"));
+        first.save_watermarks().unwrap();
+        let line = "C1\t1700000000.000000\t1700000300.000001\n";
+        assert_eq!(fs::read_to_string(dir.join("seen.tsv")).unwrap(), line);
+        let mut second = inbox(&dir);
+        assert_eq!(second.resume_point(CHANNEL), Some("1700000300.000001"));
+        second.set_resume_point(CHANNEL, None);
+        second.save_watermarks().unwrap();
+        assert_eq!(inbox(&dir).resume_point(CHANNEL), None);
+        assert_eq!(inbox(&dir).watermark(CHANNEL), Some("1700000000.000000"));
     }
 }

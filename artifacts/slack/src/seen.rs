@@ -1,6 +1,7 @@
 //! The watermarks: for each declared channel, the newest message time the door has heard live or
 //! read in a catch-up, kept in `seen.tsv` in the state directory as the channel's Slack id, a tab
-//! and the time. A catch-up reads what came after it.
+//! and the time. A catch-up reads what came after it. A catch-up that stopped with older messages
+//! unread adds a tab and its resume point: the next one reads history from before that time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -20,6 +21,8 @@ pub const MAX_CATCH_UP_SECS: u64 = 7 * 24 * 60 * 60;
 pub(crate) struct Seen {
     state_dir: PathBuf,
     marks: BTreeMap<String, String>,
+    /// The resume points, by channel id: the `latest` the next catch-up reads history before.
+    resume: BTreeMap<String, String>,
     moved: bool,
     /// The channels whose last catch-up stopped before it was done. Their watermarks stay where
     /// the catch-up left them, so the next one reads what it missed.
@@ -33,7 +36,8 @@ pub(crate) fn ts_at(secs: u64) -> String {
 
 impl Seen {
     /// The watermarks kept in `state_dir`; none when the file is not there. A line that is not a
-    /// channel id, a tab and a Slack timestamp is refused, as the thread map refuses one.
+    /// channel id, a tab and a Slack timestamp, then perhaps a tab and a resume point, is refused,
+    /// as the thread map refuses one.
     pub(crate) fn open(state_dir: &Path) -> io::Result<Self> {
         let text = match fs::read_to_string(state_dir.join(SEEN_FILE)) {
             Ok(text) => text,
@@ -41,10 +45,20 @@ impl Seen {
             Err(e) => return Err(e),
         };
         let mut marks = BTreeMap::new();
+        let mut resume = BTreeMap::new();
         for line in text.lines().filter(|line| !line.is_empty()) {
-            match line.split_once('\t') {
-                Some((channel, ts)) if !channel.is_empty() && is_slack_ts(ts) => {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields[..] {
+                [channel, ts, ref rest @ ..]
+                    if !channel.is_empty()
+                        && is_slack_ts(ts)
+                        && rest.len() <= 1
+                        && rest.iter().all(|r| is_slack_ts(r)) =>
+                {
                     marks.insert(channel.to_owned(), ts.to_owned());
+                    if let [from] = rest {
+                        resume.insert(channel.to_owned(), (*from).to_owned());
+                    }
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -54,12 +68,36 @@ impl Seen {
                 }
             }
         }
-        Ok(Seen { state_dir: state_dir.to_owned(), marks, moved: false, held: BTreeSet::new() })
+        Ok(Seen {
+            state_dir: state_dir.to_owned(),
+            marks,
+            resume,
+            moved: false,
+            held: BTreeSet::new(),
+        })
     }
 
     /// The watermark of `channel`, when it has one.
     pub(crate) fn get(&self, channel: &str) -> Option<&str> {
         self.marks.get(channel).map(String::as_str)
+    }
+
+    /// The resume point of `channel`, when its last catch-up left older messages unread.
+    pub(crate) fn resume_point(&self, channel: &str) -> Option<&str> {
+        self.resume.get(channel).map(String::as_str)
+    }
+
+    /// Sets or clears the resume point of `channel`. It is saved with the watermarks, and only
+    /// for a channel that has a watermark.
+    pub(crate) fn set_resume_point(&mut self, channel: &str, from: Option<&str>) {
+        if self.resume.get(channel).map(String::as_str) == from {
+            return;
+        }
+        match from {
+            Some(from) => self.resume.insert(channel.to_owned(), from.to_owned()),
+            None => self.resume.remove(channel),
+        };
+        self.moved = true;
     }
 
     /// Holds the watermark of `channel` where it is, or lets it move again.
@@ -93,7 +131,10 @@ impl Seen {
         let tmp = self.state_dir.join("seen.tsv.tmp");
         let mut file = fs::File::create(&tmp)?;
         for (channel, ts) in &self.marks {
-            writeln!(file, "{channel}\t{ts}")?;
+            match self.resume.get(channel) {
+                Some(from) => writeln!(file, "{channel}\t{ts}\t{from}")?,
+                None => writeln!(file, "{channel}\t{ts}")?,
+            }
         }
         file.sync_all()?;
         fs::rename(tmp, self.state_dir.join(SEEN_FILE))?;
