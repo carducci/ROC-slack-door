@@ -16,7 +16,7 @@ its last week, never its whole past.
 
 For each declared channel, oldest first:
 
-1. `conversations.history` with `oldest` = the watermark minus 7 days, following `next_cursor`, at
+1. `conversations.history` with `oldest` = now minus 7 days, never earlier, following `next_cursor`, at
    most 1000 messages. A top-level message after the watermark is a candidate. A message whose
    `latest_reply` is after the watermark is a thread with new replies, possibly opened before the
    watermark.
@@ -53,3 +53,8 @@ The tick's read then fails, which the tick already reports as `inbox unreadable`
 The Events API over HTTP retries for about an hour and needs a public address, which the door was
 built to avoid. Neither replays nine hours. History is the only source that covers any gap, and the
 door already holds the scopes it needs.
+
+## Decisions
+
+- Decided (Dax, ikigai-slack#474): history is read from now - 7 days, never earlier, per task 1.5 and
+  the spec. A reply in a thread whose opening message is older than that isn't caught up.
