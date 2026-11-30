@@ -138,6 +138,9 @@ fn run(config: Config) -> ExitCode {
                 })
                 .collect::<Vec<_>>()
         };
+        if let Err(e) = inbox.save_watermarks() {
+            eprintln!("roc-slack-door: the watermarks could not be saved: {e}");
+        }
         for (name, delivery) in &deliveries {
             if let Err(why) = serve::drop_delivery(&intray, name, delivery) {
                 eprintln!("roc-slack-door: a delivery was not written to the inbox: {why}");

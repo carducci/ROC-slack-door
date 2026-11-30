@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::conversation::utc;
 use crate::intake::{self, Accepts};
+use crate::seen::{ts_at, Seen, MAX_CATCH_UP_SECS};
 use crate::{check_key, is_slack_ts, Event, Files, Objects, SlackTransport, Threads};
 
 /// The file in the state directory that lists the ids of events already delivered, and the
@@ -78,6 +79,8 @@ pub struct Inbox {
     accepts: BTreeMap<String, Accepts>,
     objects: Objects,
     files: Files,
+    /// Each declared channel's watermark, by Slack id.
+    seen: Seen,
 }
 
 impl Inbox {
@@ -122,6 +125,7 @@ impl Inbox {
             accepts: BTreeMap::new(),
             objects: Objects::open(state_dir)?,
             files: Files::open(state_dir)?,
+            seen: Seen::open(state_dir)?,
         })
     }
 
@@ -155,6 +159,25 @@ impl Inbox {
         event: Event,
         threads: &mut Threads<T>,
     ) -> io::Result<Option<(String, Delivery)>> {
+        let heard = match &event {
+            Event::Message { channel, ts, .. } => Some((channel.clone(), ts.clone())),
+            Event::Reaction { .. } => None,
+        };
+        let delivery = self.deliver_once(event, threads)?;
+        // Every message decided on raises its channel's watermark, delivered or not.
+        if let Some((channel, ts)) = heard {
+            if self.channels.iter().any(|c| c.id == channel) {
+                self.seen.raise(&channel, &ts);
+            }
+        }
+        Ok(delivery)
+    }
+
+    fn deliver_once<T: SlackTransport>(
+        &mut self,
+        event: Event,
+        threads: &mut Threads<T>,
+    ) -> io::Result<Option<(String, Delivery)>> {
         let mut keys = vec![event.id().to_owned()];
         keys.extend(message_key(&event));
         if keys.iter().any(|key| self.delivered.contains(key)) {
@@ -165,6 +188,36 @@ impl Inbox {
         };
         self.remember(&keys)?;
         Ok(Some(delivery))
+    }
+
+    /// The watermark of the declared channel `channel` (a Slack id): the newest message time the
+    /// inbox has decided on there, when it has one.
+    pub fn watermark(&self, channel: &str) -> Option<&str> {
+        self.seen.get(channel)
+    }
+
+    /// Saves the watermarks that moved since the last save, after a batch of deliveries.
+    pub fn save_watermarks(&mut self) -> io::Result<()> {
+        self.seen.save()
+    }
+
+    /// The time a catch-up of `channel` (a Slack id) reads after, for a connection made at `now`
+    /// (Unix seconds): its watermark, or 7 days before `now` when that is older. A channel with no
+    /// watermark is not caught up: it gets `now` as its watermark, saved, and `None`.
+    pub fn catch_up_from(&mut self, channel: &str, now: u64) -> io::Result<Option<String>> {
+        let Some(mark) = self.seen.get(channel) else {
+            self.seen.raise(channel, &ts_at(now));
+            self.seen.save()?;
+            return Ok(None);
+        };
+        let floor = ts_at(now.saturating_sub(MAX_CATCH_UP_SECS));
+        let older = crate::parse_ts(mark) < crate::parse_ts(&floor);
+        Ok(Some(if older { floor } else { mark.to_owned() }))
+    }
+
+    /// The Slack ids of the declared channels, in the order they were declared.
+    pub fn channel_ids(&self) -> Vec<String> {
+        self.channels.iter().map(|c| c.id.clone()).collect()
     }
 
     fn decide<T: SlackTransport>(
@@ -894,5 +947,84 @@ mod tests {
         fs::write(dir.join(DELIVERED_FILE), "Ev0\nEv1\n").unwrap();
         let event = reply(CHANNEL, "U1", Some(&root), "Which token?");
         assert_eq!(inbox(&dir).deliver(event, &mut threads).unwrap(), None);
+    }
+
+    /// A top-level message in `channel` by `user` at `ts`.
+    fn said_at(channel: &str, user: &str, ts: &str) -> Event {
+        Event::Message {
+            id: format!("Ev-{ts}"),
+            channel: channel.to_owned(),
+            user: user.to_owned(),
+            ts: ts.to_owned(),
+            thread: None,
+            text: "Hi".to_owned(),
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_message_decided_on_raises_the_watermark_and_it_survives_a_restart_once_saved() {
+        let dir = scratch("watermark-raised");
+        let (mut threads, _) = with_thread(&dir);
+        let mut first = inbox(&dir);
+        assert_eq!(first.watermark(CHANNEL), None);
+        first.deliver(said_at(CHANNEL, "U1", "1700000100.000001"), &mut threads).unwrap();
+        // A stranger's message is not delivered, but it was read: the watermark moves past it.
+        first.deliver(said_at(CHANNEL, "U9", "1700000200.000001"), &mut threads).unwrap();
+        assert_eq!(first.watermark(CHANNEL), Some("1700000200.000001"));
+        assert_eq!(inbox(&dir).watermark(CHANNEL), None, "saved before the batch was done");
+        first.save_watermarks().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("seen.tsv")).unwrap(), "C1\t1700000200.000001\n");
+        assert_eq!(inbox(&dir).watermark(CHANNEL), Some("1700000200.000001"));
+    }
+
+    #[test]
+    fn the_watermark_only_moves_forward() {
+        let dir = scratch("watermark-forward");
+        let (mut threads, _) = with_thread(&dir);
+        let mut inbox = inbox(&dir);
+        inbox.deliver(said_at(CHANNEL, "U1", "1700000200.000001"), &mut threads).unwrap();
+        inbox.deliver(said_at(CHANNEL, "U1", "1700000100.000001"), &mut threads).unwrap();
+        // `999999999.9` is older, though it sorts after the watermark as text.
+        inbox.deliver(said_at(CHANNEL, "U1", "999999999.900000"), &mut threads).unwrap();
+        assert_eq!(inbox.watermark(CHANNEL), Some("1700000200.000001"));
+    }
+
+    #[test]
+    fn a_message_in_an_undeclared_channel_keeps_no_watermark() {
+        let dir = scratch("watermark-undeclared");
+        let (mut threads, _) = with_thread(&dir);
+        let mut inbox = inbox(&dir);
+        inbox.deliver(said_at("C9", "U1", "1700000100.000001"), &mut threads).unwrap();
+        assert_eq!(inbox.watermark("C9"), None);
+    }
+
+    #[test]
+    fn a_channel_with_no_watermark_gets_the_connections_time_and_is_not_caught_up() {
+        let dir = scratch("watermark-first");
+        assert_eq!(inbox(&dir).catch_up_from(CHANNEL, 1_700_000_000).unwrap(), None);
+        assert_eq!(inbox(&dir).watermark(CHANNEL), Some("1700000000.000000"));
+        assert_eq!(
+            inbox(&dir).catch_up_from(CHANNEL, 1_700_000_500).unwrap().as_deref(),
+            Some("1700000000.000000")
+        );
+    }
+
+    #[test]
+    fn a_watermark_older_than_seven_days_reads_as_seven_days_ago() {
+        let dir = scratch("watermark-month");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("seen.tsv"), "C1\t1697408000.000001\n").unwrap();
+        let now = 1_697_408_000 + 30 * 24 * 60 * 60;
+        let from = inbox(&dir).catch_up_from(CHANNEL, now).unwrap();
+        assert_eq!(from, Some(format!("{}.000000", now - 7 * 24 * 60 * 60)));
+    }
+
+    #[test]
+    fn a_seen_line_that_is_not_a_channel_and_a_time_is_refused() {
+        let dir = scratch("watermark-bad");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("seen.tsv"), "C1 1700000000.000001\n").unwrap();
+        assert!(Inbox::open(&dir, CHANNEL, BOT, ["U1"]).is_err());
     }
 }

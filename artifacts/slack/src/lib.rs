@@ -20,6 +20,7 @@ mod files;
 mod inbox;
 mod intake;
 mod objects;
+mod seen;
 mod sniff;
 mod threads;
 
