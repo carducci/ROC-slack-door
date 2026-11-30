@@ -63,7 +63,11 @@ pub fn catch_up<T: SlackTransport>(
 ) -> Vec<(String, Delivery)> {
     let mut deliveries = Vec::new();
     for channel in inbox.channel_ids() {
+        inbox.hold_watermark(&channel, false);
         if let Err(why) = catch_up_channel(inbox, threads, &channel, now, &mut deliveries) {
+            // The watermark stays at the last message delivered until the next connection's
+            // catch-up reads on from it.
+            inbox.hold_watermark(&channel, true);
             eprintln!("the catch-up of {channel} stopped: {why}");
         }
         if let Err(e) = inbox.save_watermarks() {
@@ -372,6 +376,62 @@ mod tests {
         assert_eq!(inbox.watermark("C1"), Some(format!("{}.000999", at(14, 0)).as_str()));
         let rest = catch_up(&mut inbox, &mut threads, at(22, 20));
         assert_eq!(texts(&rest), ["m1000", "m1001", "m1002", "m1003", "m1004"]);
+    }
+
+    /// Two missed top-level messages in `gonk-chat`, the second opening a thread with three
+    /// missed replies.
+    fn five_missed(threads: &mut Threads<FakeSlack>) {
+        let slack = threads.transport_mut();
+        slack.say("C1", said("U1", &ts(14, 0), None, "one"));
+        slack.say("C1", said("U1", &ts(14, 30), None, "two"));
+        slack.say("C1", said("U1", &ts(15, 0), Some(&ts(14, 30)), "three"));
+        slack.say("C1", said("U1", &ts(15, 30), Some(&ts(14, 30)), "four"));
+        slack.say("C1", said("U1", &ts(16, 0), Some(&ts(14, 30)), "five"));
+    }
+
+    #[test]
+    fn a_throttled_catch_up_resumes_on_the_next_connection() {
+        let (mut inbox, mut threads) = door("throttled");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        five_missed(&mut threads);
+        // The history read answers; the read of the thread's replies is throttled.
+        threads.transport_mut().rate_limit_read_after(1, 30);
+        let first = catch_up(&mut inbox, &mut threads, at(22, 12));
+        assert_eq!(texts(&first), ["one", "two"]);
+        assert_eq!(inbox.watermark("C1"), Some(ts(14, 30).as_str()));
+
+        // A message heard live before the next connection does not move the watermark past
+        // what the catch-up missed.
+        threads.transport_mut().feed(Event::Message {
+            id: "Ev1".to_owned(),
+            channel: "C1".to_owned(),
+            user: "U1".to_owned(),
+            ts: ts(22, 13),
+            thread: None,
+            text: "heard live".to_owned(),
+            files: Vec::new(),
+        });
+        for event in threads.transport_mut().take_events() {
+            assert!(inbox.deliver_to(event, &mut threads).unwrap().is_some());
+        }
+        inbox.save_watermarks().unwrap();
+        assert_eq!(reopen("throttled").watermark("C1"), Some(ts(14, 30).as_str()));
+
+        let rest = catch_up(&mut inbox, &mut threads, at(22, 20));
+        assert_eq!(texts(&rest), ["three", "four", "five"]);
+        assert_eq!(inbox.watermark("C1"), Some(ts(22, 13).as_str()));
+    }
+
+    #[test]
+    fn an_unreachable_slack_delivers_nothing_and_the_next_connection_everything() {
+        let (mut inbox, mut threads) = door("unreachable");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        five_missed(&mut threads);
+        threads.transport_mut().fail_next(TransportError::Unavailable("dns error".to_owned()));
+        assert!(catch_up(&mut inbox, &mut threads, at(22, 12)).is_empty());
+        assert_eq!(inbox.watermark("C1"), Some(format!("{}.000000", at(13, 16)).as_str()));
+        let all = catch_up(&mut inbox, &mut threads, at(22, 20));
+        assert_eq!(texts(&all), ["one", "two", "three", "four", "five"]);
     }
 
     #[test]

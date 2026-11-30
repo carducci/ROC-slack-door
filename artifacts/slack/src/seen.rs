@@ -2,7 +2,7 @@
 //! read in a catch-up, kept in `seen.tsv` in the state directory as the channel's Slack id, a tab
 //! and the time. A catch-up reads what came after it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,9 @@ pub(crate) struct Seen {
     state_dir: PathBuf,
     marks: BTreeMap<String, String>,
     moved: bool,
+    /// The channels whose last catch-up stopped before it was done. Their watermarks stay where
+    /// the catch-up left them, so the next one reads what it missed.
+    held: BTreeSet<String>,
 }
 
 /// `secs` as a Slack timestamp: `1700000000.000000`.
@@ -51,7 +54,7 @@ impl Seen {
                 }
             }
         }
-        Ok(Seen { state_dir: state_dir.to_owned(), marks, moved: false })
+        Ok(Seen { state_dir: state_dir.to_owned(), marks, moved: false, held: BTreeSet::new() })
     }
 
     /// The watermark of `channel`, when it has one.
@@ -59,10 +62,19 @@ impl Seen {
         self.marks.get(channel).map(String::as_str)
     }
 
-    /// Moves the watermark of `channel` to `ts` when `ts` is a Slack timestamp newer than it;
-    /// never back.
+    /// Holds the watermark of `channel` where it is, or lets it move again.
+    pub(crate) fn hold(&mut self, channel: &str, held: bool) {
+        if held {
+            self.held.insert(channel.to_owned());
+        } else {
+            self.held.remove(channel);
+        }
+    }
+
+    /// Moves the watermark of `channel` to `ts` when `ts` is a Slack timestamp newer than it and
+    /// the watermark is not held; never back.
     pub(crate) fn raise(&mut self, channel: &str, ts: &str) {
-        if !is_slack_ts(ts) {
+        if !is_slack_ts(ts) || self.held.contains(channel) {
             return;
         }
         let newer = self.marks.get(channel).map_or(true, |mark| parse_ts(ts) > parse_ts(mark));

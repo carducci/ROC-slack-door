@@ -449,6 +449,8 @@ pub struct FakeSlack {
     downloads: Vec<String>,
     history_reads: Vec<String>,
     throttles: VecDeque<u64>,
+    /// How many reads answer before one is rate limited, and that one's `Retry-After`.
+    delayed_throttle: Option<(usize, u64)>,
     page_size: Option<usize>,
 }
 
@@ -489,6 +491,12 @@ impl FakeSlack {
         self.throttles.push_back(retry_after_secs);
     }
 
+    /// Lets the next `reads` reads (`history` or `replies`) answer, then makes the one after
+    /// them answer that Slack is rate limiting, with this `Retry-After`.
+    pub fn rate_limit_read_after(&mut self, reads: usize, retry_after_secs: u64) {
+        self.delayed_throttle = Some((reads, retry_after_secs));
+    }
+
     /// Makes a page of `history` hold at most `size` messages.
     pub fn set_page_size(&mut self, size: usize) {
         self.page_size = Some(size.max(1));
@@ -515,6 +523,11 @@ impl FakeSlack {
     fn next_read_failure(&mut self) -> Result<(), TransportError> {
         if let Some(retry_after_secs) = self.throttles.pop_front() {
             return Err(TransportError::RateLimited { retry_after_secs });
+        }
+        match self.delayed_throttle.take() {
+            Some((0, retry_after_secs)) => return Err(TransportError::RateLimited { retry_after_secs }),
+            Some((reads, retry_after_secs)) => self.delayed_throttle = Some((reads - 1, retry_after_secs)),
+            None => {}
         }
         self.next_failure()
     }

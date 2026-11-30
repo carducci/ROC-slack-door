@@ -196,6 +196,13 @@ impl Inbox {
         self.seen.get(channel)
     }
 
+    /// Holds the watermark of `channel` where a stopped catch-up left it, so a message heard live
+    /// does not move it past what the catch-up missed; or lets it move again, as a catch-up that
+    /// starts does.
+    pub(crate) fn hold_watermark(&mut self, channel: &str, held: bool) {
+        self.seen.hold(channel, held);
+    }
+
     /// Saves the watermarks that moved since the last save, after a batch of deliveries.
     pub fn save_watermarks(&mut self) -> io::Result<()> {
         self.seen.save()
