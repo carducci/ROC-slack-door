@@ -108,7 +108,7 @@ fn message_from(value: &Value) -> Option<Message> {
         Some(user) => (user.to_owned(), false),
         None => (value["bot_id"].as_str()?.to_owned(), true),
     };
-    Some(Message { ts, user, bot, text })
+    Some(Message { ts, user, bot, text, subtype: None, files: Vec::new() })
 }
 
 /// Treats an answer that already says the work is done as success, so a repeated reaction or

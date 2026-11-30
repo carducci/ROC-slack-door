@@ -103,6 +103,10 @@ pub struct Message {
     /// Whether the author is the door's own bot.
     pub bot: bool,
     pub text: String,
+    /// Slack's subtype for a message that is not a plain one (`file_share`, `channel_join`, ...).
+    pub subtype: Option<String>,
+    /// The files the message carries; empty for a plain message.
+    pub files: Vec<SlackFile>,
 }
 
 /// A message as the channel's history lists it. `thread_ts` is set on a message in a thread
@@ -402,8 +406,6 @@ struct Stored {
     channel: String,
     thread: Option<String>,
     message: Message,
-    subtype: Option<String>,
-    files: Vec<SlackFile>,
 }
 
 /// How many messages a page of the fake's history holds, unless the test sets it.
@@ -496,9 +498,9 @@ impl FakeSlack {
                 user: message.user,
                 bot: false,
                 text: message.text,
+                subtype: message.subtype,
+                files: message.files,
             },
-            subtype: message.subtype,
-            files: message.files,
         });
     }
 
@@ -556,9 +558,9 @@ impl FakeSlack {
                     user: user.clone(),
                     bot: false,
                     text: text.clone(),
+                    subtype: (!files.is_empty()).then(|| "file_share".to_owned()),
+                    files: files.clone(),
                 },
-                subtype: (!files.is_empty()).then(|| "file_share".to_owned()),
-                files: files.clone(),
             });
         }
         self.events.push(event);
@@ -585,9 +587,9 @@ impl SlackTransport for FakeSlack {
                 user: "UBOT".to_owned(),
                 bot: true,
                 text: text.to_owned(),
+                subtype: None,
+                files: Vec::new(),
             },
-            subtype: None,
-            files: Vec::new(),
         });
         Ok(ts)
     }
@@ -681,9 +683,9 @@ impl SlackTransport for FakeSlack {
                     user: s.message.user.clone(),
                     thread_ts: latest_reply.as_ref().map(|_| s.message.ts.clone()),
                     latest_reply,
-                    subtype: s.subtype.clone(),
+                    subtype: s.message.subtype.clone(),
                     text: s.message.text.clone(),
-                    files: s.files.clone(),
+                    files: s.message.files.clone(),
                 }
             })
             .collect();
