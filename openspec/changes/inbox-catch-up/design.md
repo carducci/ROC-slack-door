@@ -32,8 +32,14 @@ the oldest unread message, held against live messages too, until the next connec
 gap. Once that read reaches back to the watermark, the watermark moves to `top`, and the reads left
 go to what was said after it. If the bound stops the read of history older than the watermark (the
 search for older threads with new replies), nothing missed at the top level is unread, so there is no
-resume point; a reply in a thread opened there may be missed, and the door logs one line,
-`roc-slack-door: the thread scan of <channel> stopped at the bound of 1000 reads; ...`.
+resume point. The catch-up keeps a scan point instead (`scan` and two more columns): `from`, where
+the scan stopped, and `after`, the watermark it scanned for replies after. The door logs one line,
+`roc-slack-door: the thread scan of <channel> stopped at the bound of 1000 reads; ...`. The next
+catch-up reads history only down to the watermark, then scans on before `from` for threads with a
+reply after `after`, with the reads left, and moves the scan point to where it stops, until the scan
+reaches 7 days ago and the scan point is cleared. So a reply in a thread opened before the watermark
+lands on a later connection, however busy the week behind it. The watermark is not held for what
+the scan has not reached: no reply there is known.
 
 A candidate becomes an `Event::Message` with the id `catchup:<channel>:<ts>`, its channel, user, `ts`,
 `thread_ts` (for a reply; none for a top-level message), text and files. It goes through
@@ -76,3 +82,6 @@ door already holds the scopes it needs.
   Slack returns the most recent messages first, so a hard bound of 1000 reads without a resume point
   would lose the older missed messages. A connection that stops at the bound keeps the older gap's
   resume point and the next connection reads that gap. No missed message is lost.
+- The thread scan below the watermark keeps a scan point when the bound stops it (review 2 of PR
+  #171, ledger item 474): without one, every connection spent its 1000 reads on the same newest
+  history, and a reply in a thread opened further back was never read.

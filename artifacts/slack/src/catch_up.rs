@@ -5,7 +5,7 @@
 use std::fmt;
 use std::io;
 
-use crate::seen::{ts_at, Resume, MAX_CATCH_UP_SECS};
+use crate::seen::{ts_at, Resume, Scan, MAX_CATCH_UP_SECS};
 use crate::{
     parse_ts, Delivery, Event, HistoryMessage, Inbox, SlackFile, SlackTransport, Threads,
     TransportError,
@@ -96,26 +96,31 @@ fn catch_up_channel<T: SlackTransport>(
     // opened in the last 7 days is found however old the watermark.
     let read_from = ts_at(now.saturating_sub(MAX_CATCH_UP_SECS));
     let mut budget = MAX_CATCH_UP_MESSAGES;
+    // A scan the last catch-up left unfinished goes on below where it stopped, so history is read
+    // only down to the watermark until it is done.
+    let scan = inbox.scan_point(channel).cloned();
     loop {
         let Some(after) = inbox.catch_up_from(channel, now).map_err(Stop::State)? else {
             return Ok(());
         };
         let resume = inbox.resume_point(channel).cloned();
-        let pass = read_back(threads, channel, &read_from, &after, resume.as_ref(), &mut budget);
+        let below = scan.is_none();
+        let pass = read_back(threads, channel, &read_from, &after, resume.as_ref(), below, &mut budget);
         deliver(inbox, threads, channel, pass.missed, pass.cap.as_deref(), deliveries)?;
         inbox.set_resume_point(channel, pass.resume);
         if let Some(stop) = pass.stop {
             return Err(stop);
         }
         if pass.scan_stopped {
-            eprintln!(
-                "roc-slack-door: the thread scan of {channel} stopped at the bound of \
-                 {MAX_CATCH_UP_MESSAGES} reads; a new reply in a thread opened before the \
-                 watermark may be missed"
-            );
+            let point = pass.scan_from.map(|from| Scan { from, after: after.clone() });
+            inbox.set_scan_point(channel, point);
+            log_scan_stopped(channel);
         }
         let Some(read_before) = resume else {
-            return Ok(());
+            return match scan {
+                Some(scan) if budget > 0 => scan_on(inbox, threads, channel, &read_from, scan, &mut budget, deliveries),
+                _ => Ok(()),
+            };
         };
         // The older stretch is read back to the watermark, so everything up to the top of the
         // stretch read before it is decided on.
@@ -125,6 +130,43 @@ fn catch_up_channel<T: SlackTransport>(
             return Err(Stop::Bound);
         }
     }
+}
+
+/// Scans on below where the last thread scan of `channel` stopped, for threads with a reply after
+/// the watermark that scan read after, and delivers those replies. The watermark is not held for
+/// what the scan leaves: the replies it may find are not known yet. The scan point moves to where
+/// this scan stops, and is cleared once the scan reaches `read_from`.
+fn scan_on<T: SlackTransport>(
+    inbox: &mut Inbox,
+    threads: &mut Threads<T>,
+    channel: &str,
+    read_from: &str,
+    scan: Scan,
+    budget: &mut usize,
+    deliveries: &mut Vec<(String, Delivery)>,
+) -> Result<(), Stop> {
+    let below = Resume { from: scan.from.clone(), top: scan.from.clone() };
+    let pass = read_back(threads, channel, read_from, &scan.after, Some(&below), true, budget);
+    deliver(inbox, threads, channel, pass.missed, None, deliveries)?;
+    let left = pass.scan_from.is_some();
+    inbox.set_scan_point(channel, pass.scan_from.map(|from| Scan { from, ..scan }));
+    match pass.stop {
+        Some(Stop::Bound) | None => {
+            if left {
+                log_scan_stopped(channel);
+            }
+            Ok(())
+        }
+        Some(stop) => Err(stop),
+    }
+}
+
+/// Logs that the thread scan of `channel` stopped at the bound, in one plain line.
+fn log_scan_stopped(channel: &str) {
+    eprintln!(
+        "roc-slack-door: the thread scan of {channel} stopped at the bound of \
+         {MAX_CATCH_UP_MESSAGES} reads; the next connection scans on from there"
+    );
 }
 
 /// What one read back through a channel's history, and the threads it found, came to.
@@ -139,19 +181,23 @@ struct Pass {
     /// The bound stopped the read of history older than the watermark: a thread opened there
     /// with a new reply is not found.
     scan_stopped: bool,
+    /// Where a scan for threads goes on, when history or a thread found is left unread.
+    scan_from: Option<String>,
     stop: Option<Stop>,
 }
 
 /// Reads a channel's history newest first, as Slack pages it, from before the resume point when
 /// there is one, back to `read_from`, spending one of `budget` on each message read. After each
 /// page, the threads it lists with a reply after the watermark `after` are read, newest first,
-/// so what is left unread when the budget is spent is older than everything read.
+/// so what is left unread when the budget is spent is older than everything read. Unless `below`,
+/// the read stops at the first page that reaches back to the watermark.
 fn read_back<T: SlackTransport>(
     threads: &mut Threads<T>,
     channel: &str,
     read_from: &str,
     after: &str,
     resume: Option<&Resume>,
+    below: bool,
     budget: &mut usize,
 ) -> Pass {
     let newer = |ts: &str| parse_ts(ts).is_some() && parse_ts(ts) > parse_ts(after);
@@ -209,6 +255,9 @@ fn read_back<T: SlackTransport>(
                 }
             }
         }
+        if !below && listed.last().is_some_and(|m| !newer(&m.ts)) {
+            more = false;
+        }
         match next {
             Some(next) if more && stop.is_none() && *budget > 0 => cursor = Some(next),
             _ => break,
@@ -239,12 +288,13 @@ fn read_back<T: SlackTransport>(
     };
     // Slack's `latest` is not inclusive: read on from the message just newer than the newest
     // thread left unread, or from the oldest message read.
-    let from = match unread.first() {
+    let scan_from = match unread.first() {
         Some(0) => latest.map(str::to_owned),
         Some(&i) => Some(listed[i - 1].ts.clone()),
-        None if gap => oldest.or(latest).map(str::to_owned),
+        None if more => oldest.or(latest).map(str::to_owned),
         None => None,
     };
+    let from = if gap || !unread.is_empty() { scan_from.clone() } else { None };
     let resume = from.map(|from| Resume {
         top: resume
             .map(|r| r.top.clone())
@@ -253,7 +303,7 @@ fn read_back<T: SlackTransport>(
         from,
     });
     let stop = stop.or_else(|| (gap || !unread.is_empty()).then_some(Stop::Bound));
-    Pass { missed, cap, resume, scan_stopped: scan_stopped && stop.is_none(), stop }
+    Pass { missed, cap, resume, scan_stopped: scan_stopped && stop.is_none(), scan_from, stop }
 }
 
 /// Delivers what was missed, oldest first. The watermark moves with each one up to `cap`, when
@@ -576,6 +626,53 @@ mod tests {
         assert_eq!(texts(&delivered), ["missed"]);
         assert_eq!(inbox.watermark("C1"), Some(ts(14, 0).as_str()));
         assert_eq!(inbox.resume_point("C1"), None);
+    }
+
+    #[test]
+    fn a_scan_stopped_at_the_bound_scans_on_after_a_restart_though_the_watermark_moved() {
+        let (mut inbox, mut threads) = door("scan-on");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        // A thread opened at 01:00, then 1000 messages before the watermark; while the door is
+        // away, a reply in that thread and a top-level message after it.
+        let slack = threads.transport_mut();
+        slack.say("C1", said("U1", &ts(1, 0), None, "the question"));
+        for n in 0..1000u64 {
+            slack.say("C1", said("U1", &format!("{}.000100", at(13, 0) - n * 30), None, "before"));
+        }
+        slack.say("C1", said("U1", &ts(14, 0), Some(&ts(1, 0)), "the answer"));
+        slack.say("C1", said("U1", &ts(15, 0), None, "after"));
+
+        let first = catch_up(&mut inbox, &mut threads, at(22, 12));
+        assert_eq!(texts(&first), ["after"]);
+        assert_eq!(inbox.watermark("C1"), Some(ts(15, 0).as_str()));
+        let scan = inbox.scan_point("C1").cloned().expect("no scan point");
+        assert_eq!(scan.after, format!("{}.000000", at(13, 16)));
+
+        let mut inbox = reopen("scan-on");
+        assert_eq!(inbox.scan_point("C1"), Some(&scan));
+        let next = catch_up(&mut inbox, &mut threads, at(22, 20));
+        assert_eq!(texts(&next), ["the answer"]);
+        assert_eq!(inbox.scan_point("C1"), None);
+        assert_eq!(inbox.watermark("C1"), Some(ts(15, 0).as_str()));
+        assert!(catch_up(&mut inbox, &mut threads, at(22, 30)).is_empty());
+    }
+
+    #[test]
+    fn a_scan_in_progress_reads_history_only_down_to_the_watermark() {
+        let (mut inbox, mut threads) = door("scan-first");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        for n in 0..1100u64 {
+            let then = format!("{}.000100", at(13, 0) - n * 30);
+            threads.transport_mut().say("C1", said("U1", &then, None, "before"));
+        }
+        catch_up(&mut inbox, &mut threads, at(22, 12));
+        let from = inbox.scan_point("C1").expect("no scan point").from.clone();
+        threads.transport_mut().say("C1", said("U1", &ts(22, 15), None, "said while away"));
+        let next = catch_up(&mut inbox, &mut threads, at(22, 20));
+        assert_eq!(texts(&next), ["said while away"]);
+        // One page down to the watermark, then the scan on from where it stopped, to its end.
+        assert_eq!(inbox.scan_point("C1"), None);
+        assert!(parse_ts(&from) < parse_ts(&ts(13, 16)));
     }
 
     /// Two missed top-level messages in `gonk-chat`, the second opening a thread with three
