@@ -12,7 +12,8 @@ use crate::conversation::utc;
 use crate::intake::{self, Accepts};
 use crate::{check_key, is_slack_ts, Event, Files, Objects, SlackTransport, Threads};
 
-/// The file in the state directory that lists the ids of events already delivered.
+/// The file in the state directory that lists the ids of events already delivered, and the
+/// `msg:<channel>:<ts>` key of each message among them.
 const DELIVERED_FILE: &str = "delivered.txt";
 
 /// One thing the inbox delivers.
@@ -55,8 +56,18 @@ fn mint_key(ts: &str) -> String {
     format!("m-{}", ts.replace('.', "-"))
 }
 
+/// The key that names a message by its channel and time, however it arrived:
+/// `msg:C1:1700000000.000001`.
+fn message_key(event: &Event) -> Option<String> {
+    match event {
+        Event::Message { channel, ts, .. } => Some(format!("msg:{channel}:{ts}")),
+        Event::Reaction { .. } => None,
+    }
+}
+
 /// The filter between Slack's events and the inbox: only allowed people, in the configured
-/// channel, never the door's own bot, and each event at most once across restarts.
+/// channel, never the door's own bot, and each event, and each message, at most once across
+/// restarts.
 #[derive(Debug)]
 pub struct Inbox {
     channels: Vec<InboxChannel>,
@@ -126,8 +137,10 @@ impl Inbox {
     /// thread the door opened carries its key; a speaker's top-level message is recorded in it, and
     /// saved, as a new thread.
     ///
-    /// The id is recorded before the delivery is returned: a crash after this point loses the
-    /// delivery rather than repeating it, which is the at-most-once the spec asks for.
+    /// The id, and a message's `msg:` key, are recorded before the delivery is returned: a crash
+    /// after this point loses the delivery rather than repeating it, which is the at-most-once the
+    /// spec asks for. A message heard live and read again by a catch-up has two ids and one key,
+    /// so it is delivered once.
     pub fn deliver<T: SlackTransport>(
         &mut self,
         event: Event,
@@ -142,14 +155,15 @@ impl Inbox {
         event: Event,
         threads: &mut Threads<T>,
     ) -> io::Result<Option<(String, Delivery)>> {
-        let event_id = event.id().to_owned();
-        if self.delivered.contains(&event_id) {
+        let mut keys = vec![event.id().to_owned()];
+        keys.extend(message_key(&event));
+        if keys.iter().any(|key| self.delivered.contains(key)) {
             return Ok(None);
         }
         let Some(delivery) = self.decide(event, threads)? else {
             return Ok(None);
         };
-        self.remember(&event_id)?;
+        self.remember(&keys)?;
         Ok(Some(delivery))
     }
 
@@ -232,15 +246,17 @@ impl Inbox {
             .then(|| declared.name.clone())
     }
 
-    /// Appends the id to the delivered file, synced, before it is remembered in memory.
-    fn remember(&mut self, event_id: &str) -> io::Result<()> {
+    /// Appends the keys to the delivered file, synced, before they are remembered in memory.
+    fn remember(&mut self, keys: &[String]) -> io::Result<()> {
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.state_file)?;
-        writeln!(file, "{event_id}")?;
+        for key in keys {
+            writeln!(file, "{key}")?;
+        }
         file.sync_all()?;
-        self.delivered.insert(event_id.to_owned());
+        self.delivered.extend(keys.iter().cloned());
         Ok(())
     }
 }
@@ -841,5 +857,42 @@ mod tests {
 
         let mut after = inbox(&dir);
         assert_eq!(after.deliver(event, &mut threads).unwrap(), None);
+    }
+
+    /// `event` as a catch-up reads it again: the same message under the catch-up's id.
+    fn caught_up(event: &Event) -> Event {
+        let mut again = event.clone();
+        if let Event::Message { id, channel, ts, .. } = &mut again {
+            *id = format!("catchup:{channel}:{ts}");
+        }
+        again
+    }
+
+    #[test]
+    fn a_message_heard_live_and_read_again_by_a_catch_up_is_delivered_once() {
+        let dir = scratch("live-then-catchup");
+        let (mut threads, root) = with_thread(&dir);
+        let live = reply(CHANNEL, "U1", Some(&root), "Use the fine-grained token");
+        assert!(inbox(&dir).deliver(live.clone(), &mut threads).unwrap().is_some());
+        assert_eq!(inbox(&dir).deliver(caught_up(&live), &mut threads).unwrap(), None);
+    }
+
+    #[test]
+    fn a_message_caught_up_then_redelivered_live_is_delivered_once() {
+        let dir = scratch("catchup-then-live");
+        let (mut threads, root) = with_thread(&dir);
+        let live = reply(CHANNEL, "U1", Some(&root), "Use the fine-grained token");
+        let mut inbox = inbox(&dir);
+        assert!(inbox.deliver(caught_up(&live), &mut threads).unwrap().is_some());
+        assert_eq!(inbox.deliver(live, &mut threads).unwrap(), None);
+    }
+
+    #[test]
+    fn an_old_delivered_file_of_ids_only_still_loads_and_refuses_those_ids() {
+        let dir = scratch("old-delivered");
+        let (mut threads, root) = with_thread(&dir);
+        fs::write(dir.join(DELIVERED_FILE), "Ev0\nEv1\n").unwrap();
+        let event = reply(CHANNEL, "U1", Some(&root), "Which token?");
+        assert_eq!(inbox(&dir).deliver(event, &mut threads).unwrap(), None);
     }
 }
