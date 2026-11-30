@@ -18,9 +18,14 @@ struct Missed {
     files: Vec<SlackFile>,
 }
 
+/// The most messages one catch-up takes from a channel; the rest wait for the next connection.
+pub const MAX_CATCH_UP_MESSAGES: usize = 1000;
+
 /// Why the catch-up of a channel stopped before it was done.
 #[derive(Debug)]
 enum Stop {
+    /// The channel had more missed messages than one catch-up takes.
+    Bound,
     Slack(TransportError),
     State(io::Error),
 }
@@ -28,6 +33,10 @@ enum Stop {
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Stop::Bound => write!(
+                f,
+                "it took {MAX_CATCH_UP_MESSAGES} messages; the rest are read on the next connection"
+            ),
             Stop::Slack(TransportError::RateLimited { retry_after_secs }) => {
                 write!(f, "Slack is throttling the door (retry after {retry_after_secs}s)")
             }
@@ -77,8 +86,10 @@ fn catch_up_channel<T: SlackTransport>(
     let Some(after) = inbox.catch_up_from(channel, now).map_err(Stop::State)? else {
         return Ok(());
     };
-    let after_secs = parse_ts(&after).map_or(0, |(secs, _)| secs);
-    let read_from = ts_at(after_secs.saturating_sub(MAX_CATCH_UP_SECS));
+    // Nothing older than 7 days is read: a watermark is never older than that, and a thread
+    // opened in the last 7 days is found however old the watermark.
+    let read_from = ts_at(now.saturating_sub(MAX_CATCH_UP_SECS));
+    let mut budget = MAX_CATCH_UP_MESSAGES;
     let newer = |ts: &str| parse_ts(ts).is_some() && parse_ts(ts) > parse_ts(&after);
 
     let mut listed = Vec::new();
@@ -115,7 +126,7 @@ fn catch_up_channel<T: SlackTransport>(
     for root in roots {
         // Every reply in a thread comes after its opening message, so what is older than this
         // one is all known: deliver it before reading on.
-        deliver_through(inbox, threads, channel, &mut missed, Some(&root), deliveries)?;
+        deliver_through(inbox, threads, channel, &mut missed, Some(&root), &mut budget, deliveries)?;
         let replies = threads.transport_mut().replies(channel, &root, Some(&after));
         missed.extend(
             replies
@@ -131,24 +142,28 @@ fn catch_up_channel<T: SlackTransport>(
                 }),
         );
     }
-    deliver_through(inbox, threads, channel, &mut missed, None, deliveries)
+    deliver_through(inbox, threads, channel, &mut missed, None, &mut budget, deliveries)
 }
 
 /// Delivers, oldest first, each missed message no newer than `through` (all of them with none),
-/// and takes it from `missed`.
+/// and takes it from `missed`. Each one spends one of `budget`; one due when it is spent stops
+/// the catch-up, so the next connection reads on from the last one delivered.
 fn deliver_through<T: SlackTransport>(
     inbox: &mut Inbox,
     threads: &mut Threads<T>,
     channel: &str,
     missed: &mut Vec<Missed>,
     through: Option<&str>,
+    budget: &mut usize,
     deliveries: &mut Vec<(String, Delivery)>,
 ) -> Result<(), Stop> {
     missed.sort_by_key(|m| parse_ts(&m.ts));
     let due = through.map_or(missed.len(), |through| {
         missed.partition_point(|m| parse_ts(&m.ts) <= parse_ts(through))
     });
-    for m in missed.drain(..due) {
+    let taken = due.min(*budget);
+    *budget -= taken;
+    for m in missed.drain(..taken) {
         let event = Event::Message {
             id: format!("catchup:{channel}:{}", m.ts),
             channel: channel.to_owned(),
@@ -159,6 +174,9 @@ fn deliver_through<T: SlackTransport>(
             files: m.files,
         };
         deliveries.extend(inbox.deliver_to(event, threads).map_err(Stop::State)?);
+    }
+    if taken < due {
+        return Err(Stop::Bound);
     }
     Ok(())
 }
@@ -307,6 +325,53 @@ mod tests {
         threads.transport_mut().answer_next_post(&ts(15, 0));
         threads.write_in(&Capability::root(), "gonk-chat", "k", "the door").unwrap();
         assert!(catch_up(&mut inbox, &mut threads, at(22, 12)).is_empty());
+    }
+
+    #[test]
+    fn the_first_start_reads_no_past() {
+        let (mut inbox, mut threads) = door("first-start");
+        for day in 1..=365 {
+            let then = format!("{}.000100", at(12, 0) - day * 24 * 3600);
+            threads.transport_mut().say("C2", said("U2", &then, None, "from the past"));
+        }
+        threads.transport_mut().say("C2", said("U2", &ts(13, 0), None, "this morning"));
+        assert!(catch_up(&mut inbox, &mut threads, at(22, 12)).is_empty());
+        assert_eq!(inbox.watermark("C2"), Some(format!("{}.000000", at(22, 12)).as_str()));
+        assert!(threads.transport().history_reads().is_empty(), "the first start read history");
+    }
+
+    #[test]
+    fn a_door_that_was_off_for_a_month_reads_only_the_last_seven_days() {
+        let (mut inbox, mut threads) = door("month-off");
+        let now = at(22, 12);
+        let days_ago = |days: u64| format!("{}.000100", now - days * 24 * 3600);
+        catch_up(&mut inbox, &mut threads, now - 30 * 24 * 3600);
+        for days in [20, 10, 3] {
+            threads.transport_mut().say("C1", said("U1", &days_ago(days), None, &format!("{days} days ago")));
+        }
+        let delivered = catch_up(&mut inbox, &mut threads, now);
+        assert_eq!(texts(&delivered), ["3 days ago"]);
+        let seven_days_ago = format!("{}.000000", now - 7 * 24 * 3600);
+        for oldest in threads.transport().history_reads() {
+            assert!(parse_ts(oldest) >= parse_ts(&seven_days_ago), "read from {oldest}");
+        }
+    }
+
+    #[test]
+    fn a_catch_up_takes_at_most_a_thousand_messages_and_the_next_one_the_rest() {
+        let (mut inbox, mut threads) = door("bound");
+        catch_up(&mut inbox, &mut threads, at(13, 16));
+        let missed = MAX_CATCH_UP_MESSAGES as u64 + 5;
+        for n in 0..missed {
+            let ts = format!("{}.{n:06}", at(14, 0));
+            threads.transport_mut().say("C1", said("U1", &ts, None, &format!("m{n}")));
+        }
+        let first = catch_up(&mut inbox, &mut threads, at(22, 12));
+        assert_eq!(first.len(), MAX_CATCH_UP_MESSAGES);
+        assert_eq!(texts(&first).last().map(String::as_str), Some("m999"));
+        assert_eq!(inbox.watermark("C1"), Some(format!("{}.000999", at(14, 0)).as_str()));
+        let rest = catch_up(&mut inbox, &mut threads, at(22, 20));
+        assert_eq!(texts(&rest), ["m1000", "m1001", "m1002", "m1003", "m1004"]);
     }
 
     #[test]

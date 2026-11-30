@@ -447,6 +447,7 @@ pub struct FakeSlack {
     answers: VecDeque<String>,
     files: BTreeMap<String, Vec<u8>>,
     downloads: Vec<String>,
+    history_reads: Vec<String>,
     throttles: VecDeque<u64>,
     page_size: Option<usize>,
 }
@@ -464,6 +465,11 @@ impl FakeSlack {
     /// Every URL the door has asked to download, oldest first.
     pub fn downloads(&self) -> &[String] {
         &self.downloads
+    }
+
+    /// The `oldest` of every `history` read the door has made, oldest first.
+    pub fn history_reads(&self) -> &[String] {
+        &self.history_reads
     }
 
     /// Makes the next call to the transport fail with `error`, as Slack would answer it.
@@ -646,6 +652,7 @@ impl SlackTransport for FakeSlack {
         oldest: &str,
         cursor: Option<&str>,
     ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
+        self.history_reads.push(oldest.to_owned());
         self.next_read_failure()?;
         check_oldest(oldest)?;
         // The cursor is the `ts` of the last message read: the next page is what is older.
