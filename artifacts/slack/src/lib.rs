@@ -65,13 +65,14 @@ pub trait SlackTransport {
         oldest: Option<&str>,
     ) -> Result<Vec<Message>, TransportError>;
 
-    /// One page of the channel's top-level messages posted after `oldest`, newest first as
-    /// Slack answers, and the cursor of the next page when there is one. Pass the cursor back
-    /// to read on, with the same `oldest`.
+    /// One page of the channel's top-level messages posted after `oldest`, and before `latest`
+    /// when one is given, newest first as Slack answers, and the cursor of the next page when
+    /// there is one. Pass the cursor back to read on, with the same `oldest` and `latest`.
     fn history(
         &mut self,
         channel: &str,
         oldest: &str,
+        latest: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError>;
 
@@ -663,19 +664,28 @@ impl SlackTransport for FakeSlack {
         &mut self,
         channel: &str,
         oldest: &str,
+        latest: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
         self.history_reads.push(oldest.to_owned());
         self.next_read_failure()?;
         check_oldest(oldest)?;
+        let latest = match latest {
+            None => None,
+            Some(l) => match parse_ts(l) {
+                Some(key) => Some(key),
+                None => return Err(TransportError::Rejected("invalid_ts_latest".to_owned())),
+            },
+        };
         // The cursor is the `ts` of the last message read: the next page is what is older.
-        let before = match cursor {
+        let cursor = match cursor {
             None => None,
             Some(c) => match c.split_once('.').and(parse_ts(c)) {
                 Some(key) => Some(key),
                 None => return Err(TransportError::Rejected("invalid_cursor".to_owned())),
             },
         };
+        let before = latest.into_iter().chain(cursor).min();
         let mut top: Vec<&Stored> = self
             .history
             .iter()
@@ -838,15 +848,30 @@ mod tests {
             slack.say("C1", said(&format!("1700000{n}00.000001"), None, &format!("m{n}")));
         }
         slack.say("C1", said("1700000900.000001", Some("1700000200.000001"), "reply"));
-        let (page, next) = slack.history("C1", "1700000100.000001", None).unwrap();
+        let (page, next) = slack.history("C1", "1700000100.000001", None, None).unwrap();
         let texts: Vec<_> = page.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["m4", "m3"]);
-        let (page, next) = slack.history("C1", "1700000100.000001", next.as_deref()).unwrap();
+        let (page, next) = slack.history("C1", "1700000100.000001", None, next.as_deref()).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].text, "m2");
         assert_eq!(page[0].latest_reply.as_deref(), Some("1700000900.000001"));
         assert_eq!(page[0].thread_ts.as_deref(), Some("1700000200.000001"));
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn history_before_latest_pages_what_is_older_than_it_newest_first() {
+        let mut slack = FakeSlack::new();
+        slack.set_page_size(2);
+        for n in 1..=5 {
+            slack.say("C1", said(&format!("1700000{n}00.000001"), None, &format!("m{n}")));
+        }
+        let latest = Some("1700000400.000001");
+        let (page, next) = slack.history("C1", "1700000100.000001", latest, None).unwrap();
+        let texts: Vec<_> = page.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["m3", "m2"]);
+        assert_eq!(next, None);
+        assert!(slack.history("C1", "0.0", Some("soon"), None).is_err());
     }
 
     #[test]
@@ -865,10 +890,10 @@ mod tests {
         let mut slack = FakeSlack::new();
         slack.rate_limit_next_read(7);
         assert_eq!(
-            slack.history("C1", "0.0", None).unwrap_err(),
+            slack.history("C1", "0.0", None, None).unwrap_err(),
             TransportError::RateLimited { retry_after_secs: 7 }
         );
-        assert!(slack.history("C1", "0.0", None).is_ok());
+        assert!(slack.history("C1", "0.0", None, None).is_ok());
     }
 
     #[test]

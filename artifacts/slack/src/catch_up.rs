@@ -101,7 +101,7 @@ fn catch_up_channel<T: SlackTransport>(
     loop {
         let transport = threads.transport_mut();
         let (page, next) =
-            transport.history(channel, &read_from, cursor.as_deref()).map_err(Stop::Slack)?;
+            transport.history(channel, &read_from, None, cursor.as_deref()).map_err(Stop::Slack)?;
         // Pages come newest first: once one reaches back to the watermark, at most 1000 messages
         // are read. Before that, every message read is missed, and the oldest are delivered first.
         let behind = page.iter().any(|m| !newer(&m.ts));

@@ -38,11 +38,11 @@ fn a_message_posted_between_pages_does_not_repeat_one_already_read() {
     for n in 1..=3 {
         slack.say("C1", said(&format!("1700000{n}00.000001"), None, &format!("m{n}")));
     }
-    let (first, next) = slack.history("C1", "0.0", None).unwrap();
+    let (first, next) = slack.history("C1", "0.0", None, None).unwrap();
     let first: Vec<_> = first.iter().map(|m| m.text.clone()).collect();
     assert_eq!(first, ["m3", "m2"]);
     slack.say("C1", said("1700000900.000001", None, "m9"));
-    let (second, _) = slack.history("C1", "0.0", next.as_deref()).unwrap();
+    let (second, _) = slack.history("C1", "0.0", None, next.as_deref()).unwrap();
     let second: Vec<_> = second.iter().map(|m| m.text.as_str()).collect();
     assert_eq!(second, ["m1"]);
 }

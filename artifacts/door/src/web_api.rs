@@ -210,9 +210,13 @@ impl SlackTransport for WebApi {
         &mut self,
         channel: &str,
         oldest: &str,
+        latest: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<(Vec<HistoryMessage>, Option<String>), TransportError> {
         let mut query = vec![("channel", channel), ("oldest", oldest), ("limit", HISTORY_PAGE)];
+        if let Some(latest) = latest {
+            query.push(("latest", latest));
+        }
         if let Some(cursor) = cursor {
             query.push(("cursor", cursor));
         }
@@ -366,10 +370,14 @@ mod tests {
         );
         let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
         api.base_url = base;
-        let (messages, next) = api.history("C1", "1700000000.000000", Some("dXNlcjpV")).unwrap();
+        let latest = Some("1700000500.000001");
+        let (messages, next) =
+            api.history("C1", "1700000000.000000", latest, Some("dXNlcjpV")).unwrap();
         let request_line = server.join().unwrap();
         assert!(request_line.starts_with("GET /conversations.history?"), "{request_line}");
-        for part in ["channel=C1", "oldest=1700000000.000000", "cursor=dXNlcjpV"] {
+        for part in
+            ["channel=C1", "oldest=1700000000.000000", "latest=1700000500.000001", "cursor=dXNlcjpV"]
+        {
             assert!(request_line.contains(part), "{part} not in {request_line}");
         }
         assert_eq!(next.as_deref(), Some("bmV4dF90czox"));
@@ -386,9 +394,10 @@ mod tests {
         );
         let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
         api.base_url = base;
-        assert_eq!(api.history("C1", "1700000000.000000", None).unwrap(), (Vec::new(), None));
+        assert_eq!(api.history("C1", "1700000000.000000", None, None).unwrap(), (Vec::new(), None));
         let request_line = server.join().unwrap();
         assert!(!request_line.contains("cursor="), "{request_line}");
+        assert!(!request_line.contains("latest="), "{request_line}");
     }
 
     #[test]
@@ -397,7 +406,7 @@ mod tests {
             one_reply("429 Too Many Requests", "Retry-After: 30\r\n", r#"{"ok":false,"error":"ratelimited"}"#);
         let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
         api.base_url = base;
-        let error = api.history("C1", "1700000000.000000", None).unwrap_err();
+        let error = api.history("C1", "1700000000.000000", None, None).unwrap_err();
         server.join().unwrap();
         assert_eq!(error, TransportError::RateLimited { retry_after_secs: 30 });
     }

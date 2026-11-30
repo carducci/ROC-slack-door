@@ -23,7 +23,7 @@ fn an_oldest_with_a_short_fraction_is_read_as_seconds() {
     let mut slack = FakeSlack::new();
     slack.say("C1", said("1700000100.000006", None, "before"));
     slack.say("C1", said("1700000100.600000", None, "after"));
-    let (page, _) = slack.history("C1", "1700000100.5", None).unwrap();
+    let (page, _) = slack.history("C1", "1700000100.5", None, None).unwrap();
     let texts: Vec<_> = page.iter().map(|m| m.text.as_str()).collect();
     assert_eq!(texts, ["after"]);
 }
@@ -36,7 +36,7 @@ fn history_refuses_an_oldest_that_is_not_a_timestamp() {
         let mut slack = FakeSlack::new();
         slack.say("C1", said("1700000100.000001", None, "m1"));
         assert!(
-            matches!(slack.history("C1", oldest, None), Err(TransportError::Rejected(_))),
+            matches!(slack.history("C1", oldest, None, None), Err(TransportError::Rejected(_))),
             "history answered for oldest {oldest:?}"
         );
     }
