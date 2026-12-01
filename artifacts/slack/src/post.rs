@@ -52,6 +52,11 @@ pub fn check_name(name: &str) -> Result<&str, Refusal> {
     }
 }
 
+/// The name Slack is given for a file of the sniffed `content_type`.
+pub fn shown_name(name: &str, _content_type: &str) -> String {
+    name.to_owned()
+}
+
 /// Where the bytes of a posted file come from: the caller, or the files the channel holds. Never
 /// a path: the door reads nothing outside its own store for a post.
 #[derive(Debug, Clone, Copy)]
@@ -109,7 +114,7 @@ impl Outbox {
         if self.posted.contains(channel, key, &id) {
             return Ok(address);
         }
-        let name = name.map_or_else(|| default_name(&id, content_type), str::to_owned);
+        let name = name.map_or_else(|| default_name(&id, content_type), |n| shown_name(n, content_type));
         let root = threads.root_of(&channel_id, key);
         let (file, ts) = upload(threads.transport_mut(), &channel_id, root.as_deref(), &name, bytes)
             .map_err(from_transport)?;
