@@ -282,7 +282,7 @@ fn a_name_never_decides_the_type() {
 #[test]
 fn a_name_with_a_path_separator_or_a_control_character_is_bad_name_and_nothing_is_kept() {
     let (kernel, threads, dir) = door("bad-name");
-    for name in ["../mockup.png", "a/b.png", "a\\b.png", "mock\nup.png", "tab\t.png", "bell\u{7}.png", "c1\u{85}.png"] {
+    for name in ["../mockup.png", "a/b.png", "a\\b.png", "mock\nup.png", "tab\t.png", "bell\u{7}.png", "c1\u{85}.png", "rlo\u{202E}gnp.png"] {
         let err = post_named(&kernel, "fixme", "k", PNG, name).unwrap_err();
         assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("bad-name")), "{name:?}: {err:?}");
     }

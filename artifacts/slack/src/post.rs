@@ -274,6 +274,14 @@ mod tests {
     }
 
     #[test]
+    fn a_bidirectional_control_is_bad_name() {
+        for c in ['\u{061C}', '\u{200E}', '\u{202A}', '\u{202E}', '\u{2069}'] {
+            assert_eq!(check_name(&format!("a{c}b.png")), Err(Refusal::BadName), "{c:?}");
+        }
+        assert_eq!(check_name("mockup v2.png"), Ok("mockup v2.png"));
+    }
+
+    #[test]
     fn a_type_the_host_left_out_is_refused() {
         let accepts = Accepts { types: vec!["application/pdf".to_owned()], ..defaults() };
         assert_eq!(check_post(PNG, &accepts), Err(Refusal::FileTypeRefused));
