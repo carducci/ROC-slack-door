@@ -43,9 +43,11 @@ pub fn default_name(id: &ContentId, content_type: &str) -> String {
 }
 
 /// Checks the name Slack is to show for a posted file, and returns it unchanged when it holds no
-/// `/`, `\` or control character: a name is for display and never a path.
+/// `/`, `\`, control character or Unicode `Bidi_Control` (which reorders what Slack shows, so
+/// `invoice\u{202E}lmth.pdf` reads `invoicefdp.html`): a name is for display and never a path.
 pub fn check_name(name: &str) -> Result<&str, Refusal> {
-    if name.chars().any(|c| matches!(c, '/' | '\\') || c.is_control()) {
+    let bidi = |c| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    if name.chars().any(|c| matches!(c, '/' | '\\') || c.is_control() || bidi(c)) {
         Err(Refusal::BadName)
     } else {
         Ok(name)
