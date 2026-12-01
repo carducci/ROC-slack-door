@@ -276,7 +276,7 @@ fn a_name_never_decides_the_type() {
     let request = Request::new(Verb::Source, Iri::parse(answer.trim_end()).unwrap());
     let got = futures_executor::block_on(kernel.issue(request, &holding(&[("fixme", "file:read")]))).unwrap();
     assert_eq!(got.repr_type.canonical(), "image/png");
-    assert_eq!(threads.lock().unwrap().transport().uploads()[0].title, "report.pdf");
+    assert_eq!(threads.lock().unwrap().transport().uploads()[0].title, "report.pdf.png", "shown under the sniffed type");
 }
 
 #[test]

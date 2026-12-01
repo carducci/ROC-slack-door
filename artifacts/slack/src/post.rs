@@ -260,6 +260,14 @@ mod tests {
     }
 
     #[test]
+    fn a_name_keeps_the_sniffed_types_extension_or_gains_it() {
+        assert_eq!(shown_name("mockup.png", "image/png"), "mockup.png");
+        assert_eq!(shown_name("Photo.JPEG", "image/jpeg"), "Photo.JPEG");
+        assert_eq!(shown_name("invoice.html", "application/pdf"), "invoice.html.pdf");
+        assert_eq!(shown_name("mockup", "image/webp"), "mockup.webp");
+    }
+
+    #[test]
     fn a_type_the_host_left_out_is_refused() {
         let accepts = Accepts { types: vec!["application/pdf".to_owned()], ..defaults() };
         assert_eq!(check_post(PNG, &accepts), Err(Refusal::FileTypeRefused));
