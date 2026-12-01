@@ -52,9 +52,15 @@ pub fn check_name(name: &str) -> Result<&str, Refusal> {
     }
 }
 
-/// The name Slack is given for a file of the sniffed `content_type`.
-pub fn shown_name(name: &str, _content_type: &str) -> String {
-    name.to_owned()
+/// The name Slack is given for a file of the sniffed `content_type`: `name` when it ends in that
+/// type's extension, in any case, otherwise `name` with it added, since Slack takes a file's type
+/// from its filename: `invoice.html` holding a PDF is posted as `invoice.html.pdf`.
+pub fn shown_name(name: &str, content_type: &str) -> String {
+    let (ext, given) = (extension(content_type), name.rsplit_once('.').map_or("", |(_, e)| e));
+    if given.eq_ignore_ascii_case(ext) || (ext == "jpg" && given.eq_ignore_ascii_case("jpeg")) {
+        return name.to_owned();
+    }
+    format!("{name}.{ext}")
 }
 
 /// Where the bytes of a posted file come from: the caller, or the files the channel holds. Never
