@@ -8,6 +8,10 @@
 /// The media types `sniff` can confirm.
 pub const SNIFFABLE: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
+/// The media types an outgoing file may be: the image types and PDF. A channel's intake list is
+/// still held to `SNIFFABLE`.
+pub const POSTABLE: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"];
+
 /// The media type `bytes` begin as, if it is one of `SNIFFABLE`.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
