@@ -16,7 +16,7 @@ use ikigai_core::{
 };
 use roc_slack_door::{
     check_channel, check_file, default_post_accepts, descriptions, read_file, require, to_json, Accepts,
-    FileError, Files, Objects, Outbox, Posted, Refusal, SlackTransport, ThreadError, Threads, FILE_DELETE,
+    FileError, Files, Objects, Outbox, Posted, Refusal, SlackTransport, Source, ThreadError, Threads, FILE_DELETE,
     FILE_POST, FILE_READ, READ,
 };
 
@@ -234,16 +234,20 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
+/// A `bad-file` refusal of a post's arguments, saying what was wrong with them.
+fn bad_post(detail: &str) -> Error {
+    Error::InvalidArgument { name: "b3".to_owned(), detail: format!("bad-file: {detail}") }
+}
+
 /// The bytes a sink carries, `content` or `in`, as the caller piped them: inline, or content the
-/// run holds, read no further than one byte past `max`. A reference to another resource is
-/// refused: bytes come only from the caller, never from a name the door would read.
+/// run holds, read no further than `max`; none when it carries neither. A reference to another
+/// resource is refused: bytes come only from the caller, never from a name the door would read.
 async fn bytes_of(inv: &Invocation<'_>, max: u64) -> Result<Vec<u8>> {
-    let name = ["content", "in"]
-        .into_iter()
-        .find(|name| inv.request.args.get(*name).is_some())
-        .ok_or_else(|| Error::MissingArgument("content".to_owned()))?;
+    let Some(name) = ["content", "in"].into_iter().find(|name| inv.request.args.get(*name).is_some()) else {
+        return Ok(Vec::new());
+    };
     if let Some(ArgRef::Reference(_)) = inv.request.args.get(name) {
-        return Err(to_error(ThreadError::Refused(Refusal::BadFile)));
+        return Err(bad_post("the bytes come on stdin, or by `b3=` from the channel's own files, never from a name"));
     }
     let limit = usize::try_from(max).unwrap_or(usize::MAX);
     match inv.content_body(name).await?.collect(limit).await {
@@ -280,10 +284,26 @@ impl<T: SlackTransport + Send + 'static> Endpoint for ThreadFileEndpoint<T> {
         let poisoned = || Error::Endpoint("the thread map is poisoned".to_owned());
         let max = self.outbox.lock().map_err(|_| poisoned())?.accepts.max_bytes;
         let bytes = bytes_of(inv, max).await?;
+        // `b3=` names a file the channel holds; empty bytes beside it are no bytes (`< /dev/null`).
+        let held = match inv.request.args.get("b3") {
+            None => None,
+            Some(_) => {
+                let hex = inv.inline_str("b3")?;
+                let id = check_file(&format!("b3:{}", hex.strip_prefix("b3:").unwrap_or(hex)))
+                    .map_err(|_| bad_post("`b3=` is 64 lowercase hex digits"))?;
+                Some(id)
+            }
+        };
+        let source = match (&held, bytes.is_empty()) {
+            (Some(_), false) => return Err(bad_post("send bytes or `b3=`, not both")),
+            (Some(id), true) => Source::Held(id),
+            (None, false) => Source::Bytes(&bytes),
+            (None, true) => return Err(Error::MissingArgument("content".to_owned())),
+        };
         let mut threads = self.threads.lock().map_err(|_| poisoned())?;
         let mut outbox = self.outbox.lock().map_err(|_| poisoned())?;
         let address = outbox
-            .post(&mut threads, inv.capability, channel, key, &bytes, unix_now())
+            .post(&mut threads, inv.capability, channel, key, source, unix_now())
             .map_err(to_error)?;
         Ok(ok_text(&address))
     }

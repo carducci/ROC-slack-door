@@ -11,8 +11,8 @@ use ikigai_core::{Capability, ContentId};
 
 use crate::threads::from_transport;
 use crate::{
-    check_key, require, sniff_post, Accepts, FileEntry, Files, Objects, Posted, Refusal, SlackTransport, ThreadError,
-    Threads, TransportError, FILE_POST, POSTABLE,
+    check_key, read_file, require, sniff_post, Accepts, FileEntry, FileError, Files, Objects, Posted, Refusal,
+    SlackTransport, ThreadError, Threads, TransportError, FILE_POST, POSTABLE,
 };
 
 /// The most bytes an outgoing file may have unless the host says otherwise: 10 MB.
@@ -42,6 +42,14 @@ pub fn default_name(id: &ContentId, content_type: &str) -> String {
     format!("{}.{}", &hex["b3:".len().."b3:".len() + 8], extension(content_type))
 }
 
+/// Where the bytes of a posted file come from: the caller, or the files the channel holds. Never
+/// a path: the door reads nothing outside its own store for a post.
+#[derive(Debug, Clone, Copy)]
+pub enum Source<'a> {
+    Bytes(&'a [u8]),
+    Held(&'a ContentId),
+}
+
 /// What posting a file needs beside the threads: the object store and the index it keeps the
 /// bytes in, the record of what was posted, and the host's outgoing types and limit.
 #[derive(Debug)]
@@ -53,22 +61,35 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    /// Posts `bytes` into the thread `key` names in the declared channel `channel`, for a caller
-    /// holding `capability`, at `now` (Unix seconds), and answers the file's address,
-    /// `urn:slack:channel:{channel}:file:b3:{hex}`. A key with no thread opens one with the file.
-    /// Bytes this thread already posted are not posted again.
+    /// Posts the file `source` names into the thread `key` names in the declared channel
+    /// `channel`, for a caller holding `capability`, at `now` (Unix seconds), and answers the
+    /// file's address, `urn:slack:channel:{channel}:file:b3:{hex}`. A key with no thread opens one
+    /// with the file. Bytes this thread already posted are not posted again. A held file the
+    /// channel doesn't name is `no-file`.
     pub fn post<T: SlackTransport>(
         &mut self,
         threads: &mut Threads<T>,
         capability: &Capability,
         channel: &str,
         key: &str,
-        bytes: &[u8],
+        source: Source<'_>,
         now: u64,
     ) -> Result<String, ThreadError> {
         let channel_id = threads.id_of(channel)?;
         require(capability, channel, FILE_POST).map_err(ThreadError::Refused)?;
         check_key(key).map_err(ThreadError::Refused)?;
+        let held;
+        let bytes = match source {
+            Source::Bytes(bytes) => bytes,
+            Source::Held(id) => {
+                held = match read_file(&self.files, &self.objects, channel, id) {
+                    Ok((_, bytes)) => bytes,
+                    Err(FileError::Refused(refusal)) => return Err(ThreadError::Refused(refusal)),
+                    Err(FileError::State(e)) => return Err(ThreadError::State(e)),
+                };
+                held.as_slice()
+            }
+        };
         let content_type = check_post(bytes, &self.accepts).map_err(ThreadError::Refused)?;
         let id = self.keep(channel, bytes, content_type).map_err(ThreadError::State)?;
         let address = format!("urn:slack:channel:{channel}:file:{id}");

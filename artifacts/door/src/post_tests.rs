@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ikigai_core::{ArgRef, Capability, ContentId, Error, Iri, Kernel, Representation, Request, Result, Verb};
-use roc_slack_door::{scope, FakeSlack, Threads, TransportError, UploadStep};
+use roc_slack_door::{scope, FakeSlack, FileEntry, Files, Objects, Threads, TransportError, UploadStep};
 
 use crate::serve::{kernel, Shared};
 
@@ -167,6 +167,77 @@ fn only_sink_is_served_on_a_threads_files() {
         let request = Request::new(verb, Iri::parse("urn:slack:channel:fixme:thread:k:file").unwrap());
         assert!(futures_executor::block_on(kernel.issue(request, &Capability::root())).is_err(), "{verb:?}");
     }
+}
+
+/// `channel` received `bytes`, as intake keeps a speaker's file; answers their hex digest.
+fn received(dir: &std::path::Path, channel: &str, bytes: &[u8]) -> String {
+    let id = Objects::open(dir).unwrap().put(bytes).unwrap();
+    let entry = FileEntry { id: id.clone(), content_type: "image/png".to_owned(), name: "F07DAVID".to_owned() };
+    Files::open(dir).unwrap().add(channel, entry).unwrap();
+    id.to_string()["b3:".len()..].to_owned()
+}
+
+fn post_held(kernel: &Kernel, channel: &str, key: &str, hex: &str, bytes: &[u8]) -> Result<Representation> {
+    let iri = format!("urn:slack:channel:{channel}:thread:{key}:file");
+    sink(kernel, &iri, bytes, &[("b3", hex)], &holding(&[(channel, "file:post")]))
+}
+
+/// Spec `files`, "Posting David's screenshot into another thread".
+#[test]
+fn a_screenshot_the_channel_holds_is_posted_by_its_hash() {
+    let (kernel, threads, dir) = door("held");
+    let shot = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDRdavid";
+    let hex = received(&dir, "fixme", shot);
+    let answer = text(post_held(&kernel, "fixme", "mago-1700", &hex, b"").unwrap());
+    assert_eq!(answer, address("fixme", shot));
+    let threads = threads.lock().unwrap();
+    let up = &threads.transport().uploads()[0];
+    assert_eq!((up.channel.as_str(), up.bytes.as_slice()), ("C2", &shot[..]));
+    let index = std::fs::read_to_string(dir.join("files/fixme.tsv")).unwrap();
+    assert!(index.contains("F07DAVID"), "the received file keeps its index entry: {index}");
+}
+
+/// Spec `files`, "A hash the channel doesn't hold".
+#[test]
+fn a_hash_the_channel_does_not_hold_is_no_file_and_nothing_is_posted() {
+    let (kernel, threads, dir) = door("unheld");
+    let elsewhere = received(&dir, "gonk-chat", PNG);
+    let never = "0".repeat(64);
+    for hex in [elsewhere.as_str(), never.as_str()] {
+        let err = post_held(&kernel, "fixme", "mago-1700", hex, b"").unwrap_err();
+        assert!(matches!(&err, Error::NotFound(m) if m.starts_with("no-file")), "{hex}: {err:?}");
+    }
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
+}
+
+#[test]
+fn bytes_and_a_hash_together_are_bad_file_and_nothing_is_posted() {
+    let (kernel, threads, dir) = door("both");
+    let hex = received(&dir, "fixme", PNG);
+    let err = post_held(&kernel, "fixme", "k", &hex, PDF).unwrap_err();
+    assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("bad-file")), "{err:?}");
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
+}
+
+#[test]
+fn a_malformed_hash_is_bad_file() {
+    let (kernel, _, _) = door("malformed");
+    let upper = "A".repeat(64);
+    for hex in ["xyz", upper.as_str(), "", "../../etc/passwd"] {
+        let err = post_held(&kernel, "fixme", "k", hex, b"").unwrap_err();
+        assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("bad-file")), "{hex}: {err:?}");
+    }
+}
+
+#[test]
+fn bytes_named_by_a_reference_are_bad_file_and_never_read() {
+    let (kernel, threads, dir) = door("reference");
+    let hex = received(&dir, "fixme", PNG);
+    let request = Request::new(Verb::Sink, Iri::parse("urn:slack:channel:fixme:thread:k:file").unwrap())
+        .with_arg("content", ArgRef::Reference(Iri::parse(&format!("urn:slack:channel:fixme:file:b3:{hex}")).unwrap()));
+    let err = futures_executor::block_on(kernel.issue(request, &Capability::root())).unwrap_err();
+    assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("bad-file")), "{err:?}");
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
 }
 
 #[test]
