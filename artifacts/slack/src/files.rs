@@ -142,8 +142,10 @@ impl Files {
         let mut names = Vec::new();
         for e in fs::read_dir(&self.dir)? {
             let file = e?.file_name().to_string_lossy().into_owned();
+            // Only a channel's index: not a temporary name, and not a record beside it, such as
+            // the files a channel posted (`{channel}.posted.tsv`).
             if let Some(name) = file.strip_suffix(".tsv") {
-                if !name.starts_with('.') {
+                if !name.contains('.') {
                     names.push(name.to_string());
                 }
             }
@@ -219,6 +221,19 @@ mod tests {
         files.add("other", entry(id.clone(), "b.png")).unwrap();
         assert!(!files.delete(&objects, "fixme", &id).unwrap());
         assert!(objects.get(&id).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_posted_record_beside_the_indexes_is_not_taken_for_a_channel() {
+        let dir = temp_dir("posted");
+        let objects = Objects::open(&dir).unwrap();
+        let files = Files::open(&dir).unwrap();
+        let id = objects.put(b"shot").unwrap();
+        files.add("fixme", entry(id.clone(), "a.png")).unwrap();
+        fs::write(dir.join("files/fixme.posted.tsv"), format!("k\t{id}\tF1\t1\n")).unwrap();
+        assert!(files.delete(&objects, "fixme", &id).unwrap());
+        assert!(objects.get(&id).unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

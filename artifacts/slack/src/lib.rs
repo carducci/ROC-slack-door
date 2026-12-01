@@ -21,6 +21,8 @@ mod files;
 mod inbox;
 mod intake;
 mod objects;
+mod post;
+mod posted;
 mod seen;
 mod sniff;
 mod threads;
@@ -33,7 +35,9 @@ pub use intake::{
     Accepts, FILES_NOT_ACCEPTED, FILE_TOO_LARGE, FILE_TYPE_REFUSED, FILE_UNAVAILABLE,
 };
 pub use objects::Objects;
-pub use sniff::{sniff, SNIFFABLE};
+pub use post::{check_name, check_post, default_name, default_post_accepts, upload, Outbox, Source, DEFAULT_POST_MAX_BYTES};
+pub use posted::Posted;
+pub use sniff::{sniff, sniff_post, POSTABLE, SNIFFABLE};
 pub use threads::{is_slack_channel_id, Thread, ThreadError, Threads};
 
 /// What the door asks of Slack. The real implementation speaks the Web API and Socket Mode;
@@ -80,6 +84,24 @@ pub trait SlackTransport {
     /// `max` of them: a longer file comes back cut at `max`, so a caller that asks for one byte
     /// past its limit can tell a file that is too large.
     fn download(&mut self, url: &str, max: u64) -> Result<Vec<u8>, TransportError>;
+
+    /// The first step of Slack's external upload, `files.getUploadURLExternal`: where to send a
+    /// file of `length` bytes named `filename`. Returns the upload URL and Slack's id for the file.
+    fn upload_url(&mut self, filename: &str, length: u64) -> Result<(String, String), TransportError>;
+
+    /// The second step: sends the file's bytes to the URL `upload_url` answered.
+    fn upload_bytes(&mut self, url: &str, bytes: &[u8]) -> Result<(), TransportError>;
+
+    /// The last step, `files.completeUploadExternal`: shares the uploaded file `file`, titled
+    /// `title`, in `channel`, as a reply in `thread` when one is given and as a new message
+    /// otherwise. Returns the timestamp of the message that carries it, when Slack tells it.
+    fn complete_upload(
+        &mut self,
+        file: &str,
+        title: &str,
+        channel: &str,
+        thread: Option<&str>,
+    ) -> Result<Option<String>, TransportError>;
 
     /// The events Slack has delivered since the last call, oldest first.
     fn take_events(&mut self) -> Vec<Event>;
@@ -199,6 +221,12 @@ pub enum Refusal {
     BadFile,
     /// The channel never received a file by that name.
     NoFile,
+    /// An outgoing file's bytes are not one of the outgoing types.
+    FileTypeRefused,
+    /// An outgoing file is larger than the outgoing limit.
+    FileTooLarge,
+    /// A posted file's name holds a path separator or a control character.
+    BadName,
 }
 
 impl Refusal {
@@ -214,6 +242,9 @@ impl Refusal {
             Refusal::NoChannel(_) => "no-channel",
             Refusal::BadFile => "bad-file",
             Refusal::NoFile => "no-file",
+            Refusal::FileTypeRefused => FILE_TYPE_REFUSED,
+            Refusal::FileTooLarge => FILE_TOO_LARGE,
+            Refusal::BadName => "bad-name",
         }
     }
 }
@@ -229,6 +260,8 @@ pub const REACT: &str = "react";
 pub const FILE_READ: &str = "file:read";
 /// The action that deletes a file a channel received (the retention chore holds only this).
 pub const FILE_DELETE: &str = "file:delete";
+/// The action that posts a file into a thread of a channel.
+pub const FILE_POST: &str = "file:post";
 
 /// The capability that lets a caller `action` (`READ`, `POST` or `REACT`) in the channel `name`:
 /// `urn:cap:slack:channel:{name}:{action}`.
@@ -360,6 +393,17 @@ pub fn descriptions() -> Vec<Meta> {
             ],
         },
         Meta {
+            resource: "urn:slack:channel:{name}:thread:{key}:file",
+            description: "The files of the thread `key` in the declared channel `name`. Writing \
+                an image or a PDF, as bytes or as `b3=` the hash of a file the channel holds, \
+                keeps it by its content, posts it in the thread (opening the thread when the key \
+                has none) and answers its address, `urn:slack:channel:{name}:file:b3:{hex}`. \
+                The same bytes in the same thread post once. `name=` is the filename Slack \
+                shows, given the sniffed type's extension when it lacks it; the type always \
+                comes from the bytes. No text is posted with it.",
+            verbs: vec![("sink", "urn:cap:slack:channel:{name}:file:post")],
+        },
+        Meta {
             resource: "urn:slack:channel:{name}:thread:{key}:reaction:{reaction}",
             description: "A reaction on the opening message of the thread `key` in the declared \
                 channel `name`. Writing adds it, deleting removes it, and removing one that is \
@@ -401,6 +445,20 @@ pub struct Post {
     pub channel: String,
     pub thread: Option<String>,
     pub text: String,
+}
+
+/// A file the door's bot uploaded, as the fake records it once the upload is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    /// Slack's id for the file.
+    pub file: String,
+    pub channel: String,
+    pub thread: Option<String>,
+    /// The filename Slack shows.
+    pub title: String,
+    pub bytes: Vec<u8>,
+    /// The timestamp of the message that carries the file.
+    pub ts: String,
 }
 
 /// A message in the fake's history, with the thread it is in.
@@ -453,6 +511,25 @@ pub struct FakeSlack {
     /// How many reads answer before one is rate limited, and that one's `Retry-After`.
     delayed_throttle: Option<(usize, u64)>,
     page_size: Option<usize>,
+    /// Each step of an external upload the door has made, oldest first.
+    upload_calls: Vec<String>,
+    /// The bytes sent to each upload URL.
+    uploaded: BTreeMap<String, Vec<u8>>,
+    /// Slack's ids of the files whose upload URL was asked for, with the URL.
+    pending: BTreeMap<String, String>,
+    uploads: Vec<Upload>,
+    /// Whether the next completed upload answers without the timestamp of its message.
+    withhold_share: bool,
+    /// The step of an upload that fails next, and how.
+    upload_failure: Option<(UploadStep, TransportError)>,
+}
+
+/// One step of Slack's external upload, for a test that makes one fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadStep {
+    Url,
+    Bytes,
+    Complete,
 }
 
 impl FakeSlack {
@@ -540,11 +617,42 @@ impl FakeSlack {
         }
     }
 
-    /// Every message the door's bot has posted so far, oldest first.
+    /// Each step of every external upload the door has made, oldest first:
+    /// `files.getUploadURLExternal`, `POST {url}` and `files.completeUploadExternal`.
+    pub fn upload_calls(&self) -> &[String] {
+        &self.upload_calls
+    }
+
+    /// Every file the door's bot has uploaded and shared, oldest first.
+    pub fn uploads(&self) -> &[Upload] {
+        &self.uploads
+    }
+
+    /// Makes the next completed upload answer without the timestamp of the message that carries
+    /// the file, as Slack does while it is still sharing it.
+    pub fn withhold_next_share(&mut self) {
+        self.withhold_share = true;
+    }
+
+    /// Makes the next call of this upload `step` fail with `error`; the other steps answer.
+    pub fn fail_upload_step(&mut self, step: UploadStep, error: TransportError) {
+        self.upload_failure = Some((step, error));
+    }
+
+    fn upload_step(&mut self, step: UploadStep, call: String) -> Result<(), TransportError> {
+        self.upload_calls.push(call);
+        if self.upload_failure.as_ref().is_some_and(|(failing, _)| *failing == step) {
+            return Err(self.upload_failure.take().expect("checked").1);
+        }
+        self.next_failure()
+    }
+
+    /// Every text message the door's bot has posted so far, oldest first; a message that only
+    /// carries an uploaded file is in `uploads`.
     pub fn posts(&self) -> Vec<Post> {
         self.history
             .iter()
-            .filter(|stored| stored.message.bot)
+            .filter(|stored| stored.message.bot && stored.message.files.is_empty())
             .map(|stored| Post {
                 ts: stored.message.ts.clone(),
                 channel: stored.channel.clone(),
@@ -735,6 +843,59 @@ impl SlackTransport for FakeSlack {
         Ok(bytes[..bytes.len().min(max as usize)].to_vec())
     }
 
+    fn upload_url(&mut self, filename: &str, length: u64) -> Result<(String, String), TransportError> {
+        self.upload_step(UploadStep::Url, format!("files.getUploadURLExternal {filename} {length}"))?;
+        let file = format!("F{:04}", self.pending.len() + 1);
+        let url = format!("https://files.slack.com/upload/v1/{file}");
+        self.pending.insert(file.clone(), url.clone());
+        Ok((url, file))
+    }
+
+    fn upload_bytes(&mut self, url: &str, bytes: &[u8]) -> Result<(), TransportError> {
+        self.upload_step(UploadStep::Bytes, format!("POST {url}"))?;
+        self.uploaded.insert(url.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn complete_upload(
+        &mut self,
+        file: &str,
+        title: &str,
+        channel: &str,
+        thread: Option<&str>,
+    ) -> Result<Option<String>, TransportError> {
+        self.upload_step(UploadStep::Complete, format!("files.completeUploadExternal {file}"))?;
+        let bytes = self
+            .pending
+            .get(file)
+            .and_then(|url| self.uploaded.get(url))
+            .cloned()
+            .ok_or_else(|| TransportError::Rejected("file_not_found".to_owned()))?;
+        let ts = format!("1700000000.{:06}", self.history.len() + 1);
+        let shared = SlackFile { id: file.to_owned(), size: bytes.len() as u64, url_private: String::new() };
+        self.history.push(Stored {
+            channel: channel.to_owned(),
+            thread: thread.map(str::to_owned),
+            message: Message {
+                ts: ts.clone(),
+                user: "UBOT".to_owned(),
+                bot: true,
+                text: String::new(),
+                subtype: Some("file_share".to_owned()),
+                files: vec![shared],
+            },
+        });
+        self.uploads.push(Upload {
+            file: file.to_owned(),
+            channel: channel.to_owned(),
+            thread: thread.map(str::to_owned),
+            title: title.to_owned(),
+            bytes,
+            ts: ts.clone(),
+        });
+        Ok((!std::mem::take(&mut self.withhold_share)).then_some(ts))
+    }
+
     fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
@@ -919,6 +1080,7 @@ mod tests {
             [
                 "urn:slack:channel:{name}",
                 "urn:slack:channel:{name}:thread:{key}",
+                "urn:slack:channel:{name}:thread:{key}:file",
                 "urn:slack:channel:{name}:thread:{key}:reaction:{reaction}",
                 "urn:slack:channel:{name}:inbox",
                 "urn:slack:channel:{name}:file:b3:{hex}",

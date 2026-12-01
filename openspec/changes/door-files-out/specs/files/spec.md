@@ -59,8 +59,9 @@ The same bytes in another thread SHALL be posted there.
 
 A write MAY carry `name=`, the filename Slack shows. Without it the door SHALL name the file from the
 first eight hex digits of its hash and the extension of its sniffed type (`d4cdbfb9.png`). A name
-SHALL never decide the type, and a name with a path separator or a control character SHALL be
-refused with `bad-name`.
+SHALL never decide the type: a name that doesn't end in its sniffed type's extension SHALL be shown
+with that extension added. A name with a path separator, a control character or a bidirectional
+control SHALL be refused with `bad-name`.
 
 #### Scenario: A named mockup
 
@@ -71,6 +72,16 @@ refused with `bad-name`.
 
 - **WHEN** Dax posts a PDF with no `name=`
 - **THEN** Slack shows `<first eight hex digits>.pdf`
+
+#### Scenario: A name whose extension isn't the type
+
+- **WHEN** Dax posts bytes the door sniffs as a PDF with `name=invoice.html`
+- **THEN** Slack shows `invoice.html.pdf`
+
+#### Scenario: A name that reorders itself
+
+- **WHEN** Dax posts a PNG with a name holding U+202E RIGHT-TO-LEFT OVERRIDE
+- **THEN** the write is refused with `bad-name`, and nothing is posted
 
 ### Requirement: An outgoing file's type and size come from its bytes
 

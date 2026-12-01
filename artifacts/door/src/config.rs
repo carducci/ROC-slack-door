@@ -8,12 +8,14 @@ use std::fmt;
 use std::path::PathBuf;
 
 // The media types the door can confirm from a file's bytes, the ones its sniffer knows.
-use roc_slack_door::{Accepts, SNIFFABLE};
+use roc_slack_door::{Accepts, DEFAULT_POST_MAX_BYTES, POSTABLE, SNIFFABLE};
 
 pub const BOT_TOKEN: &str = "SLACK_BOT_TOKEN";
 pub const APP_TOKEN: &str = "SLACK_APP_TOKEN";
 pub const CHANNELS: &str = "SLACK_CHANNELS";
 pub const STATE_DIR: &str = "ROC_STATE_DIR";
+pub const POST_FILE_TYPES: &str = "SLACK_POST_FILE_TYPES";
+pub const POST_FILE_MAX_BYTES: &str = "SLACK_POST_FILE_MAX_BYTES";
 
 /// Settings that no longer exist, each with what replaces it. Setting one is refused.
 const RETIRED: [(&str, &str); 3] = [
@@ -41,6 +43,9 @@ pub struct Config {
     pub app_token: String,
     pub channels: Vec<ChannelConfig>,
     pub state_dir: PathBuf,
+    /// The files the door posts into threads, in every channel: independent of what a channel
+    /// accepts from people.
+    pub post_files: Accepts,
 }
 
 /// Why a start is refused: one message per problem, each naming the setting or channel.
@@ -54,6 +59,7 @@ impl fmt::Debug for Config {
             .field("app_token", &"<redacted>")
             .field("channels", &self.channels)
             .field("state_dir", &self.state_dir)
+            .field("post_files", &self.post_files)
             .finish()
     }
 }
@@ -192,6 +198,25 @@ impl Config {
             }
             channels.push(ChannelConfig { name, id, speakers, file_types, file_max_bytes });
         }
+        let post_types: Vec<String> = match value(POST_FILE_TYPES) {
+            Some(listed) => listed
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect(),
+            None => POSTABLE.map(str::to_owned).to_vec(),
+        };
+        for t in post_types.iter().filter(|t| !POSTABLE.contains(&t.as_str())) {
+            problems.push(format!("{POST_FILE_TYPES} lists file type {t:?}, which the door can't detect: fix {POST_FILE_TYPES}"));
+        }
+        let post_limit = value(POST_FILE_MAX_BYTES);
+        let post_max_bytes = match post_limit.as_deref() {
+            Some(v) => v.trim().parse::<u64>().ok().filter(|n| *n > 0),
+            None => Some(DEFAULT_POST_MAX_BYTES),
+        };
+        if post_max_bytes.is_none() {
+            problems.push(format!("{POST_FILE_MAX_BYTES} is not a positive number of bytes: fix {POST_FILE_MAX_BYTES}"));
+        }
         if !problems.is_empty() {
             return Err(Refused(problems));
         }
@@ -200,6 +225,7 @@ impl Config {
             app_token: value(APP_TOKEN).unwrap_or_default(),
             channels,
             state_dir: PathBuf::from(value(STATE_DIR).unwrap_or_default()),
+            post_files: Accepts { types: post_types, max_bytes: post_max_bytes.unwrap_or_default() },
         })
     }
 }
@@ -404,6 +430,50 @@ mod tests {
         let file = file_with("SLACK_CHANNEL_FIXME_FILE_TYPES=image/png,text/html\nSLACK_CHANNEL_FIXME_FILE_MAX_BYTES=5\n");
         let problem = only(refused(&file));
         assert!(problem.contains("text/html") && problem.contains("fixme"), "{problem}");
+    }
+
+    /// Spec `configuration`, "The defaults": images and PDF up to 10 MB, whatever a channel takes.
+    #[test]
+    fn unset_outgoing_settings_post_images_and_pdf_up_to_ten_megabytes() {
+        let config = Config::resolve(&file_with(""), no_env).unwrap();
+        let types = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"].map(String::from).to_vec();
+        assert_eq!(config.post_files, Accepts { types, max_bytes: 10_485_760 });
+        assert!(config.channels.iter().all(|c| c.file_types.is_empty()));
+    }
+
+    #[test]
+    fn the_outgoing_settings_are_read_and_independent_of_a_channels_intake() {
+        let file = file_with(&format!(
+            "{IMAGES}SLACK_CHANNEL_FIXME_FILE_MAX_BYTES=100\nSLACK_POST_FILE_TYPES=Application/PDF, image/png\n\
+             SLACK_POST_FILE_MAX_BYTES=2048\n"
+        ));
+        let config = Config::resolve(&file, no_env).unwrap();
+        let types = ["application/pdf", "image/png"].map(String::from).to_vec();
+        assert_eq!(config.post_files, Accepts { types, max_bytes: 2048 });
+        assert_eq!(config.channels[1].file_max_bytes, Some(100));
+    }
+
+    /// Spec `configuration`, "A type the sniffer can't detect".
+    #[test]
+    fn an_outgoing_type_that_cannot_be_detected_stops_the_start_naming_the_setting_and_type() {
+        let problem = only(refused(&file_with("SLACK_POST_FILE_TYPES=image/png,application/zip\n")));
+        assert!(problem.contains("SLACK_POST_FILE_TYPES") && problem.contains("application/zip"), "{problem}");
+    }
+
+    #[test]
+    fn a_bad_outgoing_limit_stops_the_start_naming_the_setting() {
+        for bad in ["0", "10MB", "-1", " "] {
+            let env = |name: &str| (name == POST_FILE_MAX_BYTES).then(|| bad.to_owned());
+            let problem = only(Config::resolve(&file_with(""), env).unwrap_err().0);
+            assert!(problem.contains("SLACK_POST_FILE_MAX_BYTES") && problem.contains("positive number"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn pdf_is_still_refused_in_a_channels_intake_list() {
+        let file = file_with("SLACK_CHANNEL_FIXME_FILE_TYPES=application/pdf\nSLACK_CHANNEL_FIXME_FILE_MAX_BYTES=5\n");
+        let problem = only(refused(&file));
+        assert!(problem.contains("application/pdf") && problem.contains("SLACK_CHANNEL_FIXME_FILE_TYPES"), "{problem}");
     }
 
     #[test]

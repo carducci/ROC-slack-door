@@ -19,6 +19,7 @@ written against them can move to another chat system by swapping the door undern
 | Name | Verbs | What it is |
 |---|---|---|
 | `urn:slack:channel:{name}:thread:{key}` | source, sink, exists | A conversation, named by a key the caller chooses. The first write opens it as a new message in the channel; later writes reply in the thread. Reading returns the conversation as JSON, with no Slack ids in it. |
+| `urn:slack:channel:{name}:thread:{key}:file` | sink, gated by `urn:cap:slack:channel:{name}:file:post` | Posts an image or a PDF into the thread, from the bytes written or from `b3=` a file the channel holds, and answers the file's `urn:slack:channel:{name}:file:b3:{hex}`. The same bytes in the same thread post once. |
 | `urn:slack:channel:{name}:thread:{key}:reaction:{reaction}` | sink, delete | A reaction on the thread's opening message (`white_check_mark`, for example). |
 | `urn:slack:channel:{name}:inbox` ([ikigai-intray](https://crates.io/crates/ikigai-intray)) | Source and Delete, gated by `urn:cap:slack:channel:{name}:read`; every other verb, Sink included, is refused | Where replies and reactions from a channel's speakers land, tagged with the thread's key. A speaker's message that starts a new conversation is recorded as a thread and lands under a key the door mints (`m-` and its time, e.g. `m-1700000000-000001`), so a reply goes under it. |
 
@@ -68,6 +69,7 @@ oauth_config:
     bot:
       - chat:write
       - files:read
+      - files:write
       - groups:history
       - reactions:read
       - reactions:write
@@ -79,12 +81,15 @@ settings:
   socket_mode_enabled: true
 ```
 
-`files:read` lets the door download the files a speaker posts. An app installed before it was
-added needs the scope added and the app reinstalled; the bot token is checked then to still work.
+`files:read` lets the door download the files a speaker posts, and `files:write` lets it upload
+the files a caller posts into a thread. An app installed before either was added needs the scope
+added and the app reinstalled; the bot token is checked then to still work.
 
-Reading a kept file takes `urn:slack:channel:<name>:file:read`, and deleting one takes
-`urn:slack:channel:<name>:file:delete`; both are separate from the other verbs, so a caller
-holding only one of them cannot do the other.
+Reading a kept file takes `urn:cap:slack:channel:<name>:file:read`, deleting one takes
+`urn:cap:slack:channel:<name>:file:delete`, and posting one into a thread takes
+`urn:cap:slack:channel:<name>:file:post`. Each is separate from the others and from posting text
+(`…:post`), so a caller holding only one of them cannot do another: grant `file:post` only for the
+channels a caller may post files in.
 
 Install the app to the workspace. Then make a private channel for the door, and invite the bot
 to it (`/invite @<bot name>`).
@@ -134,6 +139,26 @@ start and names the channel. The door decides a file's type from its bytes and i
 the type Slack reports; a file of another type, or over the limit, is refused and not stored. Files
 are kept once, by content, under `objects/` in the state directory, and read at
 `urn:slack:channel:<name>:file:b3:<hex>` with `urn:cap:slack:channel:<name>:file:read`.
+
+What the door posts is set apart from what a channel accepts from people, once for every channel:
+
+```sh
+SLACK_POST_FILE_TYPES=image/png,image/jpeg,image/gif,image/webp,application/pdf
+SLACK_POST_FILE_MAX_BYTES=10485760
+```
+
+Those are the defaults, images and PDF up to 10 MB, and hold when the lines are left out; a
+channel that lists no file types, such as `gonk-chat` above, still takes files posted into its
+threads. A type the door can't detect (only those five), or a limit that isn't a positive number
+of bytes, stops the start and names the setting. A caller holding
+`urn:cap:slack:channel:<name>:file:post` posts a file into a thread by writing its bytes to
+`urn:slack:channel:<name>:thread:<key>:file`, or `b3=<hex>` with no bytes for a file the channel
+already holds; `name=<shown-name>` is the filename Slack shows, and only that, with the sniffed
+type's extension added when it doesn't end in it (`invoice.html` holding a PDF shows as
+`invoice.html.pdf`). The door checks the
+type and size from the bytes, keeps the file like a received one, uploads it (a key with no thread
+opens one) and answers `urn:slack:channel:<name>:file:b3:<hex>`. The same bytes in the same thread
+post once: each post is recorded in `files/<name>.posted.tsv` in the state directory.
 
 ### 4. Run it as a user service
 

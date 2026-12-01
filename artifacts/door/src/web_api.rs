@@ -13,11 +13,18 @@ use crate::socket::{files_of, Heard};
 
 const BASE_URL: &str = "https://slack.com/api";
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Where Slack takes an uploaded file's bytes. The bot token is sent to nothing else.
+const UPLOAD_HOST: &str = "https://files.slack.com/";
+/// How many times a completed upload that opens a thread asks `files.info` for the message
+/// that carries it, and how long it waits before each: Slack shares a file after it answers.
+const SHARE_TRIES: usize = 3;
+const SHARE_WAIT: Duration = Duration::from_secs(1);
 
 /// The Web API, speaking as the door's bot, and what its Socket Mode connection hears.
 pub struct WebApi {
     agent: ureq::Agent,
     base_url: String,
+    upload_host: String,
     token: String,
     heard: Receiver<Heard>,
 }
@@ -27,9 +34,22 @@ impl WebApi {
         WebApi {
             agent: ureq::AgentBuilder::new().timeout(TIMEOUT).build(),
             base_url: BASE_URL.to_owned(),
+            upload_host: UPLOAD_HOST.to_owned(),
             token: bot_token.to_owned(),
             heard,
         }
+    }
+
+    /// One Web API method, with its arguments as a form: `files.completeUploadExternal` takes
+    /// its `files` as a JSON string in a form field.
+    fn call_form(&self, method: &str, form: &[(&str, &str)]) -> Result<Value, TransportError> {
+        let url = format!("{}/{method}", self.base_url);
+        let response = self
+            .agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_form(form);
+        answered(response)
     }
 
     /// What the Socket Mode connection has heard since the last call, in order: each `hello`,
@@ -139,6 +159,15 @@ fn history_message_from(value: &Value) -> Option<HistoryMessage> {
         text: text_of("text").unwrap_or_default(),
         files: files_of(value),
     })
+}
+
+/// The timestamp of the message that shares `file` (a file object, as `files.info` and
+/// `files.completeUploadExternal` describe it) in `channel`, once Slack has shared it there.
+fn share_ts(file: &Value, channel: &str) -> Option<String> {
+    ["public", "private"]
+        .iter()
+        .find_map(|kind| file["shares"][kind][channel][0]["ts"].as_str())
+        .map(str::to_owned)
 }
 
 /// How many messages a page of `conversations.history` asks for; Slack advises no more than 200.
@@ -252,6 +281,61 @@ impl SlackTransport for WebApi {
             .read_to_end(&mut bytes)
             .map_err(|e| TransportError::Unavailable(format!("download cut short: {e}")))?;
         Ok(bytes)
+    }
+
+    /// `files.getUploadURLExternal`, its arguments in the query as the other reads have them.
+    fn upload_url(&mut self, filename: &str, length: u64) -> Result<(String, String), TransportError> {
+        let length = length.to_string();
+        let value = self.call_get("files.getUploadURLExternal", &[("filename", filename), ("length", &length)])?;
+        let field = |name: &str| {
+            value[name]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| TransportError::Unavailable(format!("no {name} in the answer")))
+        };
+        Ok((field("upload_url")?, field("file_id")?))
+    }
+
+    /// The bytes, POSTed raw to the upload URL with the bot token, which goes only to Slack's file
+    /// host: a URL anywhere else is refused before anything is sent.
+    fn upload_bytes(&mut self, url: &str, bytes: &[u8]) -> Result<(), TransportError> {
+        if !url.starts_with(&self.upload_host) {
+            return Err(TransportError::Rejected("an upload URL off Slack's file host".to_owned()));
+        }
+        let response = self
+            .agent
+            .post(url)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(bytes);
+        refused(response).map(|_| ())
+    }
+
+    /// `files.completeUploadExternal` into `channel`, in `thread` when given. A new message's
+    /// timestamp is read from the file's shares; Slack may share it after answering, so when the
+    /// answer has none, `files.info` is asked a few times before the upload answers without one.
+    fn complete_upload(
+        &mut self,
+        file: &str,
+        title: &str,
+        channel: &str,
+        thread: Option<&str>,
+    ) -> Result<Option<String>, TransportError> {
+        let files = json!([{ "id": file, "title": title }]).to_string();
+        let mut form = vec![("files", files.as_str()), ("channel_id", channel)];
+        if let Some(thread) = thread {
+            form.push(("thread_ts", thread));
+        }
+        let value = self.call_form("files.completeUploadExternal", &form)?;
+        let mut ts = share_ts(&value["files"][0], channel);
+        for _ in 0..SHARE_TRIES {
+            if ts.is_some() || thread.is_some() {
+                break;
+            }
+            std::thread::sleep(SHARE_WAIT);
+            ts = self.call_get("files.info", &[("file", file)]).ok().and_then(|info| share_ts(&info["file"], channel));
+        }
+        Ok(ts)
     }
 
     /// The events the Socket Mode connection has heard since the last call. Whatever else it
@@ -462,6 +546,119 @@ mod tests {
         let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
         assert!(api.download(&format!("{base}/files-pri/T1-F1/a.png"), 100).is_err());
         server.join().unwrap();
+    }
+
+    /// Serves one request on a loopback port, answering `answer` as JSON, and records the
+    /// request's head lines and its body.
+    fn one_exchange(answer: &'static str) -> (String, std::thread::JoinHandle<(Vec<String>, Vec<u8>)>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() <= 2 {
+                    break;
+                }
+                lines.push(line.trim_end().to_owned());
+            }
+            let length = lines
+                .iter()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|n| n.parse::<usize>().unwrap()))
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            (lines, body)
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn an_upload_url_is_asked_for_with_the_filename_and_length_in_the_query() {
+        let (base, server) =
+            one_exchange(r#"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/ABC","file_id":"F123"}"#);
+        let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
+        api.base_url = base;
+        let got = api.upload_url("mockup.png", 2048).unwrap();
+        assert_eq!(got, ("https://files.slack.com/upload/v1/ABC".to_owned(), "F123".to_owned()));
+        let (lines, _) = server.join().unwrap();
+        assert!(lines[0].starts_with("GET /files.getUploadURLExternal?"), "{lines:?}");
+        assert!(lines[0].contains("filename=mockup.png") && lines[0].contains("length=2048"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_bytes_are_posted_to_the_upload_url_on_slacks_file_host_only() {
+        let (base, server) = one_exchange("OK");
+        let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
+        api.upload_host = format!("{base}/upload/");
+        api.upload_bytes(&format!("{base}/upload/v1/ABC"), b"\x89PNG bytes").unwrap();
+        let (lines, body) = server.join().unwrap();
+        assert!(lines[0].starts_with("POST /upload/v1/ABC"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.eq_ignore_ascii_case("authorization: Bearer xoxb-test")), "{lines:?}");
+        assert_eq!(body, b"\x89PNG bytes");
+        let elsewhere = api.upload_bytes("https://example.com/upload/v1/ABC", b"x").unwrap_err();
+        assert_eq!(elsewhere, TransportError::Rejected("an upload URL off Slack's file host".to_owned()));
+    }
+
+    #[test]
+    fn a_completed_upload_names_the_file_channel_and_thread_and_answers_its_share() {
+        let (base, server) = one_exchange(
+            r#"{"ok":true,"files":[{"id":"F123","title":"mockup.png",
+                "shares":{"private":{"C2":[{"ts":"1700000300.000200","thread_ts":"1700000000.000100"}]}}}]}"#,
+        );
+        let mut api = WebApi::new("xoxb-test", std::sync::mpsc::channel().1);
+        api.base_url = base;
+        let ts = api.complete_upload("F123", "mockup.png", "C2", Some("1700000000.000100")).unwrap();
+        assert_eq!(ts.as_deref(), Some("1700000300.000200"));
+        let (lines, body) = server.join().unwrap();
+        assert!(lines[0].starts_with("POST /files.completeUploadExternal"), "{lines:?}");
+        let form: Vec<(String, String)> = String::from_utf8(body)
+            .unwrap()
+            .split('&')
+            .map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap();
+                let decoded = percent_decode(v);
+                (k.to_owned(), decoded)
+            })
+            .collect();
+        let field = |name: &str| form.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        assert_eq!(field("channel_id").as_deref(), Some("C2"));
+        assert_eq!(field("thread_ts").as_deref(), Some("1700000000.000100"));
+        let files: Value = serde_json::from_str(&field("files").unwrap()).unwrap();
+        assert_eq!(files, json!([{ "id": "F123", "title": "mockup.png" }]));
+    }
+
+    #[test]
+    fn a_share_is_found_among_public_or_private_shares_of_its_channel_only() {
+        let public = json!({ "shares": { "public": { "C1": [{ "ts": "1.000001" }] } } });
+        assert_eq!(share_ts(&public, "C1").as_deref(), Some("1.000001"));
+        assert_eq!(share_ts(&public, "C2"), None);
+        assert_eq!(share_ts(&json!({ "id": "F1" }), "C1"), None);
+    }
+
+    /// `application/x-www-form-urlencoded` decoding, enough for the test's own fields.
+    fn percent_decode(text: &str) -> String {
+        let bytes = text.replace('+', " ").into_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                out.push(u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap(), 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
     }
 
     #[test]

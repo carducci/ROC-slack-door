@@ -15,8 +15,9 @@ use ikigai_core::{
     Kernel, Representation, Request, Result, ReprType, Space, UriTemplate, Verb,
 };
 use roc_slack_door::{
-    check_channel, check_file, descriptions, read_file, require, to_json, FileError, Files, Objects,
-    Refusal, SlackTransport, ThreadError, Threads, FILE_DELETE, FILE_READ, READ,
+    check_channel, check_file, default_post_accepts, descriptions, read_file, require, to_json, Accepts,
+    FileError, Files, Objects, Outbox, Posted, Refusal, SlackTransport, Source, ThreadError, Threads, FILE_DELETE,
+    FILE_POST, FILE_READ, READ,
 };
 
 use roc_slack_door::{utc, Delivery};
@@ -115,6 +116,17 @@ fn to_error(error: ThreadError) -> Error {
         ThreadError::Refused(Refusal::NoFile) => {
             Error::NotFound("no-file: this channel never received that file".to_owned())
         }
+        ThreadError::Refused(refusal @ (Refusal::FileTypeRefused | Refusal::FileTooLarge)) => Error::InvalidArgument {
+            name: "content".to_owned(),
+            detail: match refusal {
+                Refusal::FileTooLarge => "file-too-large: the file is over the door's outgoing limit".to_owned(),
+                _ => "file-type-refused: the file's bytes are not a type the door posts".to_owned(),
+            },
+        },
+        ThreadError::Refused(Refusal::BadName) => Error::InvalidArgument {
+            name: "name".to_owned(),
+            detail: "bad-name: a file's name holds no `/`, `\\` or control character".to_owned(),
+        },
         ThreadError::Refused(Refusal::NotGranted(scope)) => {
             Error::Denied(format!("not-granted: this call needs `{scope}`").into())
         }
@@ -218,6 +230,98 @@ impl<T: SlackTransport + Send + 'static> Endpoint for ChannelThreadEndpoint<T> {
 
     fn describe(&self) -> Description {
         described("slack-channel-thread", "urn:slack:channel:{name}:thread:{key}")
+    }
+}
+
+/// The time now, in Unix seconds.
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+/// A `bad-file` refusal of a post's arguments, saying what was wrong with them.
+fn bad_post(detail: &str) -> Error {
+    Error::InvalidArgument { name: "b3".to_owned(), detail: format!("bad-file: {detail}") }
+}
+
+/// The bytes a sink carries, `content` or `in`, as the caller piped them: inline, or content the
+/// run holds, read no further than `max`; none when it carries neither. A reference to another
+/// resource is refused: bytes come only from the caller, never from a name the door would read.
+async fn bytes_of(inv: &Invocation<'_>, max: u64) -> Result<Vec<u8>> {
+    let Some(name) = ["content", "in"].into_iter().find(|name| inv.request.args.get(*name).is_some()) else {
+        return Ok(Vec::new());
+    };
+    if let Some(ArgRef::Reference(_)) = inv.request.args.get(name) {
+        return Err(bad_post("the bytes come on stdin, or by `b3=` from the channel's own files, never from a name"));
+    }
+    let limit = usize::try_from(max).unwrap_or(usize::MAX);
+    match inv.content_body(name).await?.collect(limit).await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        Err(Error::OverBudget { .. }) => Err(to_error(ThreadError::Refused(Refusal::FileTooLarge))),
+        Err(other) => Err(other),
+    }
+}
+
+/// `urn:slack:channel:{name}:thread:{key}:file`: a sink posts a file into the thread and answers
+/// its address. It needs the channel's `file:post` and nothing else; the bytes are read only once
+/// the caller holds it.
+pub struct ThreadFileEndpoint<T: SlackTransport> {
+    threads: Shared<T>,
+    outbox: Arc<Mutex<Outbox>>,
+    declared: Vec<String>,
+    /// The declared channel this binding is bound under by its literal name.
+    channel: String,
+}
+
+#[async_trait]
+impl<T: SlackTransport + Send + 'static> Endpoint for ThreadFileEndpoint<T> {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let channel = self.channel.as_str();
+        check_channel(&self.declared, channel).map_err(|refusal| to_error(ThreadError::Refused(refusal)))?;
+        if inv.request.verb != Verb::Sink {
+            return Err(Error::Endpoint(format!(
+                "urn:slack:channel:{{name}}:thread:{{key}}:file takes sink, not {:?}",
+                inv.request.verb
+            )));
+        }
+        require(inv.capability, channel, FILE_POST).map_err(|refusal| to_error(ThreadError::Refused(refusal)))?;
+        let key = inv.bindings.get("key").unwrap_or_default();
+        let poisoned = || Error::Endpoint("the thread map is poisoned".to_owned());
+        let max = self.outbox.lock().map_err(|_| poisoned())?.accepts.max_bytes;
+        let bytes = bytes_of(inv, max).await?;
+        // `b3=` names a file the channel holds; empty bytes beside it are no bytes (`< /dev/null`).
+        let held = match inv.request.args.get("b3") {
+            None => None,
+            Some(_) => {
+                let hex = inv.inline_str("b3")?;
+                let id = check_file(&format!("b3:{}", hex.strip_prefix("b3:").unwrap_or(hex)))
+                    .map_err(|_| bad_post("`b3=` is 64 lowercase hex digits"))?;
+                Some(id)
+            }
+        };
+        let source = match (&held, bytes.is_empty()) {
+            (Some(_), false) => return Err(bad_post("send bytes or `b3=`, not both")),
+            (Some(id), true) => Source::Held(id),
+            (None, false) => Source::Bytes(&bytes),
+            (None, true) => return Err(Error::MissingArgument("content".to_owned())),
+        };
+        let name = match inv.request.args.get("name") {
+            None => None,
+            Some(_) => Some(inv.inline_str("name")?),
+        };
+        let mut threads = self.threads.lock().map_err(|_| poisoned())?;
+        let mut outbox = self.outbox.lock().map_err(|_| poisoned())?;
+        let address = outbox
+            .post(&mut threads, inv.capability, channel, key, source, name, unix_now())
+            .map_err(to_error)?;
+        Ok(ok_text(&address))
+    }
+
+    fn name(&self) -> &str {
+        "urn:slack:channel:thread:file"
+    }
+
+    fn describe(&self) -> Description {
+        described("slack-channel-thread-file", "urn:slack:channel:{name}:thread:{key}:file")
     }
 }
 
@@ -397,17 +501,25 @@ impl<T: SlackTransport + Send + 'static> Endpoint for FileEndpoint<T> {
 /// The Slack resources, bound per declared channel. The reaction template is bound before the
 /// thread's: its final variable would otherwise take the whole reaction IRI as a key. The inbox
 /// template is bound after the thread and reaction templates, so an address ending in `:inbox`
-/// that they match is theirs, and before the catch-all. `link` says whether the door can reach
-/// Slack, for the inbox.
+/// that they match is theirs, and before the catch-all. A thread's files are bound after the
+/// reaction, so a reaction named `file` is still a reaction, and before the thread. `link` says
+/// whether the door can reach Slack, for the inbox; `post_files` is what files may go out.
 pub fn slack_space<T: SlackTransport + Send + 'static>(
     threads: Shared<T>,
     declared: Vec<String>,
     root: std::path::PathBuf,
     link: Link,
+    post_files: Accepts,
 ) -> EndpointSpace {
     let mut space = EndpointSpace::new();
     // The spaces directory sits in the state directory, beside `files/` and `objects/`.
     let state = root.parent().unwrap_or(&root);
+    let outbox = Arc::new(Mutex::new(Outbox {
+        objects: Objects::open(state).expect("the object store opens under the state directory"),
+        files: Files::open(state).expect("the file index opens under the state directory"),
+        posted: Posted::open(state).expect("the record of posted files reads under the state directory"),
+        accepts: post_files,
+    }));
     // Every channel's addresses are bound by its literal name, never a `{name}` variable: an
     // address under an undeclared channel then matches only the catch-all, which describes no verbs
     // and refuses as `no-channel`. A variable at the end of the channel's own address would also
@@ -431,6 +543,16 @@ pub fn slack_space<T: SlackTransport + Send + 'static>(
                     "slack-channel-reaction",
                     "urn:slack:channel:{name}:thread:{key}:reaction:{reaction}",
                 )),
+            )
+            .bind(
+                UriTemplate::parse(&format!("urn:slack:channel:{channel}:thread:{{key}}:file"))
+                    .expect("a declared channel"),
+                ThreadFileEndpoint {
+                    threads: Arc::clone(&threads),
+                    outbox: Arc::clone(&outbox),
+                    declared: declared.clone(),
+                    channel: channel.clone(),
+                },
             )
             .bind(
                 UriTemplate::parse(&format!("urn:slack:channel:{channel}:thread:{{key}}"))
@@ -480,24 +602,27 @@ pub fn intray(root: std::path::PathBuf) -> Kernel {
 
 /// The kernel the door serves: the Slack resources only. `urn:space:{name}` is bound to nothing
 /// here, under any capability; the inboxes are reached at `urn:slack:channel:{name}:inbox`. Its
-/// inboxes are never away from Slack: `kernel_with` takes the door's `Link`. Only tests serve one.
+/// inboxes are never away from Slack: `kernel_with` takes the door's `Link`. It posts the files
+/// the host would post with no outgoing settings. Only tests serve one.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn kernel<T: SlackTransport + Send + 'static>(
     threads: Shared<T>,
     root: std::path::PathBuf,
     declared: Vec<String>,
 ) -> Kernel {
-    kernel_with(threads, root, declared, Link::connected())
+    kernel_with(threads, root, declared, Link::connected(), default_post_accepts())
 }
 
-/// `kernel`, whose inboxes refuse a read while `link` says the door has been away from Slack.
+/// `kernel`, whose inboxes refuse a read while `link` says the door has been away from Slack, and
+/// which posts the files `post_files` allows.
 pub fn kernel_with<T: SlackTransport + Send + 'static>(
     threads: Shared<T>,
     root: std::path::PathBuf,
     declared: Vec<String>,
     link: Link,
+    post_files: Accepts,
 ) -> Kernel {
-    let space = slack_space(threads, declared, root, link);
+    let space = slack_space(threads, declared, root, link, post_files);
     Kernel::with_meta_renderer(Arc::new(space), Arc::new(JsonMeta))
 }
 
@@ -637,7 +762,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let threads = Arc::new(Mutex::new(Threads::open(&dir, "C1", FakeSlack::new()).unwrap()));
         let declared = vec!["gonk-chat".to_owned()];
-        let space = slack_space(threads, declared, dir.join("spaces"), Link::connected());
+        let space = slack_space(threads, declared, dir.join("spaces"), Link::connected(), default_post_accepts());
         let spaces: Vec<Arc<dyn Space>> = vec![Arc::new(space)];
         let kernel = Kernel::with_meta_renderer(Arc::new(Fallback::new(spaces)), Arc::new(PlainRenderer));
         let request = Request::new(Verb::Source, Iri::parse("urn:kernel:catalog").unwrap());
@@ -782,7 +907,7 @@ mod tests {
         let clock = Arc::clone(&now);
         let link = Link::starting(on_the_day(13, 0), move || *clock.lock().unwrap());
         let declared = vec!["gonk-chat".to_owned(), "fixme".to_owned()];
-        let kernel = kernel_with(threads, dir.join("spaces"), declared, link.clone());
+        let kernel = kernel_with(threads, dir.join("spaces"), declared, link.clone(), default_post_accepts());
         (kernel, link, now)
     }
 
