@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use ikigai_core::{
-    ArgRef, ArgSpec, Capability, Description, Endpoint, EndpointSpace, Error, Fallback, Invocation, Iri,
+    ActionSpec, ArgRef, ArgSpec, Capability, Description, Endpoint, EndpointSpace, Error, Fallback, Invocation, Iri,
     Kernel, Representation, Request, Result, ReprType, Space, UriTemplate, Verb,
 };
 use roc_slack_door::{
@@ -178,18 +178,38 @@ fn described(id: &str, resource: &str) -> Description {
     for input in inputs_of(resource) {
         description = description.input(input);
     }
+    if resource == INBOX {
+        description = description
+            .action(inbox_action(Verb::Source).input(ArgSpec::new("state").optional().summary("The intray state to read.")))
+            .action(inbox_action(Verb::Delete).input(
+                ArgSpec::new("content")
+                    .optional()
+                    .summary("The tuple to take, by its id, as an engine's `delete <inbox> <id>` or a pipe carries it."),
+            ));
+    }
     description
+}
+
+/// The inbox's address, as its `Meta` names it.
+const INBOX: &str = "urn:slack:channel:{name}:inbox";
+
+/// An inbox verb's contract with the arguments both verbs read. The intray's own contract is per
+/// verb, so `state` belongs to a read and `content` to a take, and neither is declared flat.
+fn inbox_action(verb: Verb) -> ActionSpec {
+    ActionSpec::new(verb)
+        .input(ArgSpec::new("match").optional().summary("A SPARQL ASK or SELECT that picks the tuples to read or take."))
+        .input(ArgSpec::new("tuple").optional().summary("The one tuple to read or take, by its address."))
 }
 
 /// The named arguments the door reads on `resource`, declared so a client that routes named
 /// arguments by the `Meta` contract sends them: a sink's text or bytes as `content` (or `in`), and
-/// the file sink's `b3` and `name`, and the inbox's `match`, `tuple` and `state`. Every one is optional; the endpoint refuses what is missing.
+/// the file sink's `b3` and `name`, and, per verb, the inbox's `match`, `tuple`, `state` (a read) and `content` (a take). Every one is optional; the endpoint refuses what is missing.
 fn inputs_of(resource: &str) -> Vec<ArgSpec> {
     let content = || ArgSpec::new("content").optional();
     let pipe = || ArgSpec::new("in").optional().summary("The same as `content`, as a pipe fills it.");
     match resource {
         "urn:slack:channel:{name}" | "urn:slack:channel:{name}:thread:{key}" => {
-            vec![content().summary("The message text to post."), pipe()]
+            vec![content().summary("The message text to post.").reads_body(), pipe().reads_body()]
         }
         "urn:slack:channel:{name}:thread:{key}:file" => vec![
             content().summary("The bytes of the file to post: an image or a PDF. Empty beside `b3`.").reads_body(),
@@ -200,11 +220,6 @@ fn inputs_of(resource: &str) -> Vec<ArgSpec> {
             ArgSpec::new("name")
                 .optional()
                 .summary("The file's name as Slack shows it; no slash, backslash or control character."),
-        ],
-        "urn:slack:channel:{name}:inbox" => vec![
-            ArgSpec::new("match").optional().summary("A SPARQL ASK or SELECT that picks the tuples to read or take."),
-            ArgSpec::new("tuple").optional().summary("The one tuple to read or take, by its address."),
-            ArgSpec::new("state").optional().summary("The intray state to read."),
         ],
         _ => Vec::new(),
     }
