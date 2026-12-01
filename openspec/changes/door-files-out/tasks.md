@@ -10,7 +10,7 @@ Builds on `channel-files` (archived): the object store, the per-channel index an
 ## 2. The upload (`slack`)
 
 - [x] 2.1 Add the external upload to the Slack transport: `files.getUploadURLExternal`, the PUT, `files.completeUploadExternal` with `channel_id` and `thread_ts`; failures are `unavailable`; the fake Slack records the calls (Writing bytes to a thread's files posts them)
-- [ ] 2.2 The posted record `files/{channel}.posted.tsv`, written after Slack's completion, read at start (The same bytes in the same thread post once)
+- [x] 2.2 The posted record `files/{channel}.posted.tsv`, written after Slack's completion, read at start (The same bytes in the same thread post once)
 
 ## 3. The resource (`door`, `slack`)
 

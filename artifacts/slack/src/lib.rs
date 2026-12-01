@@ -22,6 +22,7 @@ mod inbox;
 mod intake;
 mod objects;
 mod post;
+mod posted;
 mod seen;
 mod sniff;
 mod threads;
@@ -35,6 +36,7 @@ pub use intake::{
 };
 pub use objects::Objects;
 pub use post::{check_post, upload};
+pub use posted::Posted;
 pub use sniff::{sniff, sniff_post, POSTABLE, SNIFFABLE};
 pub use threads::{is_slack_channel_id, Thread, ThreadError, Threads};
 
