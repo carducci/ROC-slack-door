@@ -34,7 +34,7 @@ pub use intake::{
     Accepts, FILES_NOT_ACCEPTED, FILE_TOO_LARGE, FILE_TYPE_REFUSED, FILE_UNAVAILABLE,
 };
 pub use objects::Objects;
-pub use post::check_post;
+pub use post::{check_post, upload};
 pub use sniff::{sniff, sniff_post, POSTABLE, SNIFFABLE};
 pub use threads::{is_slack_channel_id, Thread, ThreadError, Threads};
 
@@ -82,6 +82,24 @@ pub trait SlackTransport {
     /// `max` of them: a longer file comes back cut at `max`, so a caller that asks for one byte
     /// past its limit can tell a file that is too large.
     fn download(&mut self, url: &str, max: u64) -> Result<Vec<u8>, TransportError>;
+
+    /// The first step of Slack's external upload, `files.getUploadURLExternal`: where to send a
+    /// file of `length` bytes named `filename`. Returns the upload URL and Slack's id for the file.
+    fn upload_url(&mut self, filename: &str, length: u64) -> Result<(String, String), TransportError>;
+
+    /// The second step: sends the file's bytes to the URL `upload_url` answered.
+    fn upload_bytes(&mut self, url: &str, bytes: &[u8]) -> Result<(), TransportError>;
+
+    /// The last step, `files.completeUploadExternal`: shares the uploaded file `file`, titled
+    /// `title`, in `channel`, as a reply in `thread` when one is given and as a new message
+    /// otherwise. Returns the timestamp of the message that carries it, when Slack tells it.
+    fn complete_upload(
+        &mut self,
+        file: &str,
+        title: &str,
+        channel: &str,
+        thread: Option<&str>,
+    ) -> Result<Option<String>, TransportError>;
 
     /// The events Slack has delivered since the last call, oldest first.
     fn take_events(&mut self) -> Vec<Event>;
@@ -411,6 +429,20 @@ pub struct Post {
     pub text: String,
 }
 
+/// A file the door's bot uploaded, as the fake records it once the upload is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    /// Slack's id for the file.
+    pub file: String,
+    pub channel: String,
+    pub thread: Option<String>,
+    /// The filename Slack shows.
+    pub title: String,
+    pub bytes: Vec<u8>,
+    /// The timestamp of the message that carries the file.
+    pub ts: String,
+}
+
 /// A message in the fake's history, with the thread it is in.
 #[derive(Debug, Clone)]
 struct Stored {
@@ -461,6 +493,25 @@ pub struct FakeSlack {
     /// How many reads answer before one is rate limited, and that one's `Retry-After`.
     delayed_throttle: Option<(usize, u64)>,
     page_size: Option<usize>,
+    /// Each step of an external upload the door has made, oldest first.
+    upload_calls: Vec<String>,
+    /// The bytes sent to each upload URL.
+    uploaded: BTreeMap<String, Vec<u8>>,
+    /// Slack's ids of the files whose upload URL was asked for, with the URL.
+    pending: BTreeMap<String, String>,
+    uploads: Vec<Upload>,
+    /// Whether the next completed upload answers without the timestamp of its message.
+    withhold_share: bool,
+    /// The step of an upload that fails next, and how.
+    upload_failure: Option<(UploadStep, TransportError)>,
+}
+
+/// One step of Slack's external upload, for a test that makes one fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadStep {
+    Url,
+    Bytes,
+    Complete,
 }
 
 impl FakeSlack {
@@ -548,11 +599,42 @@ impl FakeSlack {
         }
     }
 
-    /// Every message the door's bot has posted so far, oldest first.
+    /// Each step of every external upload the door has made, oldest first:
+    /// `files.getUploadURLExternal`, `POST {url}` and `files.completeUploadExternal`.
+    pub fn upload_calls(&self) -> &[String] {
+        &self.upload_calls
+    }
+
+    /// Every file the door's bot has uploaded and shared, oldest first.
+    pub fn uploads(&self) -> &[Upload] {
+        &self.uploads
+    }
+
+    /// Makes the next completed upload answer without the timestamp of the message that carries
+    /// the file, as Slack does while it is still sharing it.
+    pub fn withhold_next_share(&mut self) {
+        self.withhold_share = true;
+    }
+
+    /// Makes the next call of this upload `step` fail with `error`; the other steps answer.
+    pub fn fail_upload_step(&mut self, step: UploadStep, error: TransportError) {
+        self.upload_failure = Some((step, error));
+    }
+
+    fn upload_step(&mut self, step: UploadStep, call: String) -> Result<(), TransportError> {
+        self.upload_calls.push(call);
+        if self.upload_failure.as_ref().is_some_and(|(failing, _)| *failing == step) {
+            return Err(self.upload_failure.take().expect("checked").1);
+        }
+        self.next_failure()
+    }
+
+    /// Every text message the door's bot has posted so far, oldest first; a message that only
+    /// carries an uploaded file is in `uploads`.
     pub fn posts(&self) -> Vec<Post> {
         self.history
             .iter()
-            .filter(|stored| stored.message.bot)
+            .filter(|stored| stored.message.bot && stored.message.files.is_empty())
             .map(|stored| Post {
                 ts: stored.message.ts.clone(),
                 channel: stored.channel.clone(),
@@ -741,6 +823,59 @@ impl SlackTransport for FakeSlack {
             .get(url)
             .ok_or_else(|| TransportError::Rejected("HTTP 404".to_owned()))?;
         Ok(bytes[..bytes.len().min(max as usize)].to_vec())
+    }
+
+    fn upload_url(&mut self, filename: &str, length: u64) -> Result<(String, String), TransportError> {
+        self.upload_step(UploadStep::Url, format!("files.getUploadURLExternal {filename} {length}"))?;
+        let file = format!("F{:04}", self.pending.len() + 1);
+        let url = format!("https://files.slack.com/upload/v1/{file}");
+        self.pending.insert(file.clone(), url.clone());
+        Ok((url, file))
+    }
+
+    fn upload_bytes(&mut self, url: &str, bytes: &[u8]) -> Result<(), TransportError> {
+        self.upload_step(UploadStep::Bytes, format!("POST {url}"))?;
+        self.uploaded.insert(url.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn complete_upload(
+        &mut self,
+        file: &str,
+        title: &str,
+        channel: &str,
+        thread: Option<&str>,
+    ) -> Result<Option<String>, TransportError> {
+        self.upload_step(UploadStep::Complete, format!("files.completeUploadExternal {file}"))?;
+        let bytes = self
+            .pending
+            .get(file)
+            .and_then(|url| self.uploaded.get(url))
+            .cloned()
+            .ok_or_else(|| TransportError::Rejected("file_not_found".to_owned()))?;
+        let ts = format!("1700000000.{:06}", self.history.len() + 1);
+        let shared = SlackFile { id: file.to_owned(), size: bytes.len() as u64, url_private: String::new() };
+        self.history.push(Stored {
+            channel: channel.to_owned(),
+            thread: thread.map(str::to_owned),
+            message: Message {
+                ts: ts.clone(),
+                user: "UBOT".to_owned(),
+                bot: true,
+                text: String::new(),
+                subtype: Some("file_share".to_owned()),
+                files: vec![shared],
+            },
+        });
+        self.uploads.push(Upload {
+            file: file.to_owned(),
+            channel: channel.to_owned(),
+            thread: thread.map(str::to_owned),
+            title: title.to_owned(),
+            bytes,
+            ts: ts.clone(),
+        });
+        Ok((!std::mem::take(&mut self.withhold_share)).then_some(ts))
     }
 
     fn take_events(&mut self) -> Vec<Event> {

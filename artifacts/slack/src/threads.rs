@@ -461,6 +461,24 @@ mod tests {
             panic!("download {url:?}")
         }
 
+        fn upload_url(&mut self, filename: &str, _: u64) -> Result<(String, String), TransportError> {
+            panic!("asked to upload {filename:?}")
+        }
+
+        fn upload_bytes(&mut self, url: &str, _: &[u8]) -> Result<(), TransportError> {
+            panic!("uploaded to {url:?}")
+        }
+
+        fn complete_upload(
+            &mut self,
+            file: &str,
+            _: &str,
+            channel: &str,
+            _: Option<&str>,
+        ) -> Result<Option<String>, TransportError> {
+            panic!("shared {file:?} in {channel:?}")
+        }
+
         fn take_events(&mut self) -> Vec<Event> {
             panic!("took events")
         }
