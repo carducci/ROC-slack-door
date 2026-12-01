@@ -44,6 +44,10 @@ window is accepted and named here.
 Optional `name=`; default `<hex[0..8]>.<ext>` from the sniffed type (`png`, `jpg`, `gif`, `webp`,
 `pdf`). A name never decides the type (the `files` spec's "type comes from the bytes"), and one
 with `/`, `\` or a control character is refused, so a name can't smuggle a path into Slack's UI.
+Slack takes a file's type and download name from its filename, so a name not ending in the sniffed
+type's extension is given it (`invoice.html` holding a PDF is shown `invoice.html.pdf`, `.jpeg`
+counts for a JPEG), and one holding a Unicode `Bidi_Control` is refused too, since it reorders what
+is shown (PR #174 review 2).
 
 ### D6. Outgoing limits are their own setting (Michael, 2026-11-30)
 
@@ -92,7 +96,7 @@ link the artifact instead" in Dax's kickoff with:
 | Writing bytes to a thread's files posts them | door tests against the fake Slack: the two upload calls, the PUT, the answer's hash |
 | A kept file is posted by its hash | test: `b3=` of a held file posts it; an unheld hash is `no-file` |
 | The same bytes in the same thread post once | test: two writes, one upload, with the record reloaded between (the restart) |
-| A posted file's name is for display | tests: `name=` passes through; default name; `bad-name` for `/` and a control character |
+| A posted file's name is for display | tests: `name=` passes through; default name; the sniffed extension added; `bad-name` for `/`, a control character and a bidirectional control |
 | An outgoing file's type and size come from its bytes | tests: an ELF named `.pdf` refused; limit + 1 byte refused; nothing kept for either |
 | Posting a file has its own capability | tests: each of the three refusals in the spec |
 | The host sets what files may go out | config tests: defaults; an undetectable type stops the start |
