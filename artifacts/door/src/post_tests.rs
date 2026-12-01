@@ -380,6 +380,107 @@ fn a_threads_files_are_described_with_the_file_post_capability() {
     assert!(answer.contains("slack-channel-thread-file") && answer.contains(meta.description), "{answer}");
 }
 
+/// How many objects the store under `dir` holds.
+fn objects_in(dir: &std::path::Path) -> usize {
+    fn count(path: &std::path::Path) -> usize {
+        std::fs::read_dir(path).map_or(0, |entries| {
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { count(&p) } else { 1 })
+                .sum()
+        })
+    }
+    count(&dir.join("objects"))
+}
+
+/// Spec `files`, "A retried post": the door stops and starts again between the two writes, its
+/// thread map and posted record read back from the state directory, over the same Slack.
+#[test]
+fn a_retried_post_across_a_restart_is_one_upload_and_answers_the_same_address_twice() {
+    let (kernel, threads, dir) = door("retried");
+    let first = text(post_file(&kernel, "fixme", "mago-1680", PNG).unwrap());
+    drop(kernel);
+    let slack = std::mem::take(threads.lock().unwrap().transport_mut());
+    drop(threads);
+    let restarted = Arc::new(Mutex::new(Threads::open_channels(&dir, &channels(), slack).unwrap()));
+    let kernel = door_over(&dir, Arc::clone(&restarted));
+    let second = text(post_file(&kernel, "fixme", "mago-1680", PNG).unwrap());
+    assert_eq!((first.as_str(), second.as_str()), (address("fixme", PNG).as_str(), address("fixme", PNG).as_str()));
+    let threads = restarted.lock().unwrap();
+    assert_eq!(threads.transport().uploads().len(), 1, "Slack has one upload in the thread");
+    assert_eq!(threads.transport().upload_calls().len(), 3, "the second write called Slack not at all");
+}
+
+/// Spec `files`, "Another thread".
+#[test]
+fn the_same_png_in_a_second_thread_is_posted_there_too() {
+    let (kernel, threads, dir) = door("another-thread");
+    let first = text(post_file(&kernel, "fixme", "mago-1680", PNG).unwrap());
+    let second = text(post_file(&kernel, "fixme", "mago-1700", PNG).unwrap());
+    assert_eq!(first, second, "one address: the bytes are the identity");
+    let threads = threads.lock().unwrap();
+    let uploads = threads.transport().uploads();
+    assert_eq!(uploads.len(), 2);
+    assert_ne!(uploads[0].ts, uploads[1].ts);
+    assert_eq!(objects_in(&dir), 1, "the bytes are kept once");
+}
+
+/// Spec `files`, "A renamed executable".
+#[test]
+fn an_elf_named_report_pdf_is_refused_as_file_type_refused_and_nothing_is_kept_or_posted() {
+    let (kernel, threads, dir) = door("elf");
+    let elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0";
+    let err = post_named(&kernel, "fixme", "k", elf, "report.pdf").unwrap_err();
+    assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("file-type-refused")), "{err:?}");
+    assert!(threads.lock().unwrap().transport().upload_calls().is_empty(), "Slack is never asked");
+    assert_eq!(objects_in(&dir), 0, "nothing is kept");
+    assert!(!dir.join("files/fixme.tsv").exists(), "nothing is indexed");
+}
+
+/// Spec `files`, "Too large".
+#[test]
+fn an_eleven_megabyte_png_under_the_default_limit_is_file_too_large() {
+    let (kernel, threads, dir) = door("too-large");
+    let mut big = PNG.to_vec();
+    big.resize(11 * 1024 * 1024, 0);
+    let err = post_file(&kernel, "fixme", "k", &big).unwrap_err();
+    assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("file-too-large")), "{err:?}");
+    assert!(threads.lock().unwrap().transport().upload_calls().is_empty());
+    assert_eq!(objects_in(&dir), 0, "nothing is kept");
+    let mut at_limit = PNG.to_vec();
+    at_limit.resize(10_485_760, 0);
+    post_file(&kernel, "fixme", "k", &at_limit).unwrap();
+}
+
+/// Spec `configuration`, "The defaults": with neither setting in `door.env` and no file types
+/// for `gonk-chat`, the door posts images and PDF to threads in both channels.
+#[test]
+fn with_no_outgoing_settings_images_and_pdf_are_posted_in_both_channels() {
+    let (kernel, threads, _) = door("defaults");
+    for (channel, bytes) in [("gonk-chat", PNG), ("gonk-chat", PDF), ("fixme", PNG), ("fixme", PDF)] {
+        post_file(&kernel, channel, "k", bytes).unwrap_or_else(|e| panic!("{channel}: {e}"));
+    }
+    let threads = threads.lock().unwrap();
+    let channels: Vec<&str> = threads.transport().uploads().iter().map(|u| u.channel.as_str()).collect();
+    assert_eq!(channels, ["C1", "C1", "C2", "C2"]);
+}
+
+#[test]
+fn the_hosts_outgoing_types_and_limit_hold_for_every_channel() {
+    let dir = std::env::temp_dir().join(format!("roc-door-post-host-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let threads = Arc::new(Mutex::new(Threads::open_channels(&dir, &channels(), FakeSlack::new()).unwrap()));
+    let only_pdf = roc_slack_door::Accepts { types: vec!["application/pdf".to_owned()], max_bytes: 64 };
+    let declared = vec!["gonk-chat".to_owned(), "fixme".to_owned()];
+    let kernel = crate::serve::kernel_with(Arc::clone(&threads), dir.join("spaces"), declared, crate::serve::Link::connected(), only_pdf);
+    let err = post_file(&kernel, "gonk-chat", "k", PNG).unwrap_err();
+    assert!(err.to_string().contains("file-type-refused"), "{err}");
+    let err = post_file(&kernel, "fixme", "k", &[PDF, &[b' '; 64][..]].concat()).unwrap_err();
+    assert!(err.to_string().contains("file-too-large"), "{err}");
+    post_file(&kernel, "fixme", "k", PDF).unwrap();
+}
+
 #[test]
 fn a_door_restarted_over_the_same_state_reads_its_posted_record() {
     let (kernel, threads, dir) = door("restart-quick");
