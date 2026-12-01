@@ -290,6 +290,96 @@ fn a_name_with_a_path_separator_or_a_control_character_is_bad_name_and_nothing_i
     assert!(!dir.join("files/fixme.tsv").exists(), "nothing is indexed");
 }
 
+/// Spec `files`, "A text poster can't post files".
+#[test]
+fn a_text_poster_cannot_post_files() {
+    let (kernel, threads, _) = door("text-poster");
+    let iri = "urn:slack:channel:gonk-chat:thread:k:file";
+    let err = sink(&kernel, iri, PNG, &[], &holding(&[("gonk-chat", "post")])).unwrap_err();
+    assert!(matches!(&err, Error::Denied(m) if m.contains("urn:cap:slack:channel:gonk-chat:file:post")), "{err:?}");
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
+}
+
+/// Spec `files`, "A file poster can't post text".
+#[test]
+fn a_file_poster_cannot_post_text() {
+    let (kernel, threads, _) = door("file-poster");
+    let held = holding(&[("gonk-chat", "file:post")]);
+    for iri in ["urn:slack:channel:gonk-chat:thread:k", "urn:slack:channel:gonk-chat"] {
+        let err = sink(&kernel, iri, b"hello", &[], &held).unwrap_err();
+        assert!(matches!(&err, Error::Denied(m) if m.contains("urn:cap:slack:channel:gonk-chat:post")), "{iri}: {err:?}");
+    }
+    assert!(threads.lock().unwrap().transport().posts().is_empty());
+}
+
+/// Spec `files`, "Another channel".
+#[test]
+fn a_file_poster_in_one_channel_cannot_post_files_in_another() {
+    let (kernel, threads, _) = door("other-channel");
+    let iri = "urn:slack:channel:fixme:thread:k:file";
+    let err = sink(&kernel, iri, PNG, &[], &holding(&[("gonk-chat", "file:post")])).unwrap_err();
+    assert!(matches!(&err, Error::Denied(m) if m.contains("urn:cap:slack:channel:fixme:file:post")), "{err:?}");
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
+}
+
+#[test]
+fn no_other_capability_admits_posting_a_file() {
+    let (kernel, threads, dir) = door("no-other");
+    for action in ["post", "read", "react", "file:read", "file:delete"] {
+        let err = post_with(&kernel, PNG, &holding(&[("fixme", action)])).unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "{action}: {err:?}");
+    }
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
+    assert!(!dir.join("files/fixme.tsv").exists(), "nothing is kept for a refused caller");
+}
+
+fn post_with(kernel: &Kernel, bytes: &[u8], held: &Capability) -> Result<Representation> {
+    sink(kernel, "urn:slack:channel:fixme:thread:k:file", bytes, &[], held)
+}
+
+#[test]
+fn file_post_admits_nothing_but_posting_a_file() {
+    let (kernel, threads, dir) = door("only-post");
+    let hex = received(&dir, "fixme", PNG);
+    let held = holding(&[("fixme", "file:post")]);
+    let file = format!("urn:slack:channel:fixme:file:b3:{hex}");
+    let issue = |verb, iri: &str| {
+        let mut request = Request::new(verb, Iri::parse(iri).unwrap());
+        if verb == Verb::Sink {
+            request = request.with_arg("content", ArgRef::Inline(b"hello".to_vec()));
+        }
+        futures_executor::block_on(kernel.issue(request, &held))
+    };
+    for (verb, iri) in [
+        (Verb::Source, file.as_str()),
+        (Verb::Delete, file.as_str()),
+        (Verb::Source, "urn:slack:channel:fixme:inbox"),
+        (Verb::Delete, "urn:slack:channel:fixme:inbox"),
+        (Verb::Sink, "urn:slack:channel:fixme:thread:k:reaction:tada"),
+        (Verb::Source, "urn:slack:channel:fixme:thread:k"),
+        (Verb::Exists, "urn:slack:channel:fixme:thread:k"),
+    ] {
+        let err = issue(verb, iri).unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "{verb:?} {iri}: {err:?}");
+    }
+    post_with(&kernel, PNG, &held).unwrap();
+    assert_eq!(threads.lock().unwrap().transport().uploads().len(), 1);
+}
+
+#[test]
+fn a_threads_files_are_described_with_the_file_post_capability() {
+    let meta = roc_slack_door::descriptions()
+        .into_iter()
+        .find(|m| m.resource == "urn:slack:channel:{name}:thread:{key}:file")
+        .unwrap();
+    assert_eq!(meta.verbs, vec![("sink", "urn:cap:slack:channel:{name}:file:post")]);
+    let request = Request::new(Verb::Meta, Iri::parse("urn:slack:channel:fixme:thread:k:file").unwrap())
+        .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+    let (kernel, _, _) = door("described");
+    let answer = text(futures_executor::block_on(kernel.issue(request, &Capability::root())).unwrap());
+    assert!(answer.contains("slack-channel-thread-file") && answer.contains(meta.description), "{answer}");
+}
+
 #[test]
 fn a_door_restarted_over_the_same_state_reads_its_posted_record() {
     let (kernel, threads, dir) = door("restart-quick");

@@ -17,7 +17,7 @@ Builds on `channel-files` (archived): the object store, the per-channel index an
 - [x] 3.1 Serve `sink urn:slack:channel:{name}:thread:{key}:file`: sniff and check the limit, keep and index, open the thread if the key has none, upload, record, answer the hash address; with its description (`Meta`) (Writing bytes to a thread's files posts them)
 - [x] 3.2 `b3={hex}` posts a held file; `no-file` for an unheld hash, `bad-file` for bytes and `b3=` together (A kept file is posted by its hash)
 - [x] 3.3 `name=` with the default name and `bad-name` (A posted file's name is for display)
-- [ ] 3.4 Require `urn:cap:slack:channel:{name}:file:post`, separate both ways from `:post`, `:file:read` and `:file:delete` (Posting a file has its own capability)
+- [x] 3.4 Require `urn:cap:slack:channel:{name}:file:post`, separate both ways from `:post`, `:file:read` and `:file:delete` (Posting a file has its own capability)
 
 ## 4. Verify
 
