@@ -1,0 +1,180 @@
+//! Posting a file into a thread through the door's kernel: `urn:slack:channel:{name}:thread:{key}:file`.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use ikigai_core::{ArgRef, Capability, ContentId, Error, Iri, Kernel, Representation, Request, Result, Verb};
+use roc_slack_door::{scope, FakeSlack, Threads, TransportError, UploadStep};
+
+use crate::serve::{kernel, Shared};
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDRmockup";
+const PDF: &[u8] = b"%PDF-1.7\n%report\n";
+
+/// A door over `gonk-chat` (C1) and `fixme` (C2), with its state directory.
+fn door(name: &str) -> (Kernel, Shared<FakeSlack>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("roc-door-post-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let threads = Arc::new(Mutex::new(Threads::open_channels(&dir, &channels(), FakeSlack::new()).unwrap()));
+    (door_over(&dir, Arc::clone(&threads)), threads, dir)
+}
+
+fn channels() -> [(String, String); 2] {
+    [("gonk-chat".to_owned(), "C1".to_owned()), ("fixme".to_owned(), "C2".to_owned())]
+}
+
+fn door_over(dir: &std::path::Path, threads: Shared<FakeSlack>) -> Kernel {
+    kernel(threads, dir.join("spaces"), vec!["gonk-chat".to_owned(), "fixme".to_owned()])
+}
+
+fn holding(scopes: &[(&str, &str)]) -> Capability {
+    Capability::scoped(scopes.iter().map(|(n, a)| scope(n, a)))
+}
+
+/// A sink to `iri` carrying `bytes` (none when empty) and the arguments `args`.
+fn sink(kernel: &Kernel, iri: &str, bytes: &[u8], args: &[(&str, &str)], held: &Capability) -> Result<Representation> {
+    let mut request = Request::new(Verb::Sink, Iri::parse(iri).unwrap());
+    if !bytes.is_empty() {
+        request = request.with_arg("content", ArgRef::Inline(bytes.to_vec()));
+    }
+    for (name, value) in args {
+        request = request.with_arg(*name, ArgRef::Inline(value.as_bytes().to_vec()));
+    }
+    futures_executor::block_on(kernel.issue(request, held))
+}
+
+fn post_file(kernel: &Kernel, channel: &str, key: &str, bytes: &[u8]) -> Result<Representation> {
+    let iri = format!("urn:slack:channel:{channel}:thread:{key}:file");
+    sink(kernel, &iri, bytes, &[], &holding(&[(channel, "file:post")]))
+}
+
+fn text(reply: Representation) -> String {
+    String::from_utf8(reply.bytes.to_vec()).unwrap()
+}
+
+fn address(channel: &str, bytes: &[u8]) -> String {
+    format!("urn:slack:channel:{channel}:file:{}\n", ContentId::of(bytes))
+}
+
+/// Spec `files`, "A mockup into a thread".
+#[test]
+fn a_mockup_is_posted_as_a_reply_in_the_thread_and_answers_its_hash_address() {
+    let (kernel, threads, _) = door("mockup");
+    let thread = "urn:slack:channel:fixme:thread:mago-1680";
+    sink(&kernel, thread, b"Fixed; here is how it looks", &[], &holding(&[("fixme", "post")])).unwrap();
+    let answer = text(post_file(&kernel, "fixme", "mago-1680", PNG).unwrap());
+    assert_eq!(answer, address("fixme", PNG));
+    let threads = threads.lock().unwrap();
+    let slack = threads.transport();
+    let root = slack.posts()[0].ts.clone();
+    assert_eq!(slack.uploads().len(), 1);
+    let up = &slack.uploads()[0];
+    assert_eq!((up.channel.as_str(), up.thread.as_deref(), up.bytes.as_slice()), ("C2", Some(root.as_str()), PNG));
+    assert_eq!(slack.upload_calls().len(), 3, "getUploadURLExternal, the bytes, completeUploadExternal");
+}
+
+/// Spec `files`, "A file opens a thread".
+#[test]
+fn a_file_to_a_key_with_no_thread_opens_it_and_a_later_text_replies_under_it() {
+    let (kernel, threads, _) = door("opens");
+    post_file(&kernel, "gonk-chat", "mockup-1", PNG).unwrap();
+    let opened = {
+        let threads = threads.lock().unwrap();
+        let up = threads.transport().uploads()[0].clone();
+        assert_eq!((up.channel.as_str(), up.thread.as_deref()), ("C1", None));
+        up.ts
+    };
+    let thread = "urn:slack:channel:gonk-chat:thread:mockup-1";
+    sink(&kernel, thread, b"That is the new header", &[], &holding(&[("gonk-chat", "post")])).unwrap();
+    let posts = threads.lock().unwrap().transport().posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].thread.as_deref(), Some(opened.as_str()));
+}
+
+/// Spec `files`, "The posted file reads back".
+#[test]
+fn the_posted_file_reads_back_with_the_type_sniffed_from_it() {
+    let (kernel, _, _) = door("reads-back");
+    let answer = text(post_file(&kernel, "fixme", "report-1", PDF).unwrap());
+    let request = Request::new(Verb::Source, Iri::parse(answer.trim_end()).unwrap());
+    let got = futures_executor::block_on(kernel.issue(request, &holding(&[("fixme", "file:read")]))).unwrap();
+    assert_eq!(got.bytes, PDF);
+    assert_eq!(got.repr_type.canonical(), "application/pdf");
+}
+
+#[test]
+fn a_file_slack_shared_without_saying_where_is_posted_and_the_key_keeps_no_thread() {
+    let (kernel, threads, _) = door("withheld");
+    threads.lock().unwrap().transport_mut().withhold_next_share();
+    assert_eq!(text(post_file(&kernel, "fixme", "k", PNG).unwrap()), address("fixme", PNG));
+    let exists = Request::new(Verb::Exists, Iri::parse("urn:slack:channel:fixme:thread:k").unwrap());
+    let open = futures_executor::block_on(kernel.issue(exists, &holding(&[("fixme", "read")]))).unwrap();
+    assert_eq!(text(open), "false\n");
+    // The post itself is recorded: a retry doesn't post it again.
+    post_file(&kernel, "fixme", "k", PNG).unwrap();
+    assert_eq!(threads.lock().unwrap().transport().uploads().len(), 1);
+}
+
+#[test]
+fn a_busy_slack_is_unavailable_records_nothing_and_the_retry_posts_once() {
+    let (kernel, threads, _) = door("busy");
+    for step in [UploadStep::Url, UploadStep::Bytes, UploadStep::Complete] {
+        let busy = TransportError::RateLimited { retry_after_secs: 3 };
+        threads.lock().unwrap().transport_mut().fail_upload_step(step, busy);
+        let err = post_file(&kernel, "fixme", "k", PNG).unwrap_err();
+        assert!(matches!(&err, Error::Unavailable(m) if m.contains("retry after 3s")), "{step:?}: {err:?}");
+    }
+    post_file(&kernel, "fixme", "k", PNG).unwrap();
+    post_file(&kernel, "fixme", "k", PNG).unwrap();
+    assert_eq!(threads.lock().unwrap().transport().uploads().len(), 1);
+}
+
+#[test]
+fn a_bad_key_or_an_undeclared_channel_is_refused_before_anything_is_kept() {
+    let (kernel, threads, dir) = door("refused");
+    let err = post_file(&kernel, "fixme", "a:b", PNG).unwrap_err();
+    assert!(matches!(&err, Error::InvalidArgument { name, .. } if name == "key"), "{err:?}");
+    let held = Capability::root();
+    let err = sink(&kernel, "urn:slack:channel:random:thread:k:file", PNG, &[], &held).unwrap_err();
+    assert!(err.to_string().contains("no-channel"), "{err}");
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
+    assert!(!dir.join("files/fixme.tsv").exists(), "nothing is indexed");
+}
+
+#[test]
+fn a_reaction_named_file_is_still_a_reaction() {
+    let (kernel, threads, _) = door("reaction-file");
+    let held = Capability::root();
+    sink(&kernel, "urn:slack:channel:fixme:thread:k", b"Opening", &[], &held).unwrap();
+    sink(&kernel, "urn:slack:channel:fixme:thread:k:reaction:file", b"", &[], &held).unwrap();
+    let threads = threads.lock().unwrap();
+    assert_eq!(threads.transport().reactions().len(), 1);
+    assert!(threads.transport().uploads().is_empty());
+}
+
+#[test]
+fn a_write_with_no_bytes_is_missing_its_content() {
+    let (kernel, _, _) = door("no-bytes");
+    let err = post_file(&kernel, "fixme", "k", b"").unwrap_err();
+    assert!(matches!(&err, Error::MissingArgument(name) if name == "content"), "{err:?}");
+}
+
+#[test]
+fn only_sink_is_served_on_a_threads_files() {
+    let (kernel, _, _) = door("verbs");
+    for verb in [Verb::Source, Verb::Delete, Verb::Exists] {
+        let request = Request::new(verb, Iri::parse("urn:slack:channel:fixme:thread:k:file").unwrap());
+        assert!(futures_executor::block_on(kernel.issue(request, &Capability::root())).is_err(), "{verb:?}");
+    }
+}
+
+#[test]
+fn a_door_restarted_over_the_same_state_reads_its_posted_record() {
+    let (kernel, threads, dir) = door("restart-quick");
+    post_file(&kernel, "fixme", "k", PNG).unwrap();
+    drop(kernel);
+    let restarted = door_over(&dir, Arc::clone(&threads));
+    post_file(&restarted, "fixme", "k", PNG).unwrap();
+    assert_eq!(threads.lock().unwrap().transport().uploads().len(), 1);
+}

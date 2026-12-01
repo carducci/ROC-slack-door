@@ -35,7 +35,7 @@ pub use intake::{
     Accepts, FILES_NOT_ACCEPTED, FILE_TOO_LARGE, FILE_TYPE_REFUSED, FILE_UNAVAILABLE,
 };
 pub use objects::Objects;
-pub use post::{check_post, upload};
+pub use post::{check_post, default_name, default_post_accepts, upload, Outbox, DEFAULT_POST_MAX_BYTES};
 pub use posted::Posted;
 pub use sniff::{sniff, sniff_post, POSTABLE, SNIFFABLE};
 pub use threads::{is_slack_channel_id, Thread, ThreadError, Threads};
@@ -257,6 +257,8 @@ pub const REACT: &str = "react";
 pub const FILE_READ: &str = "file:read";
 /// The action that deletes a file a channel received (the retention chore holds only this).
 pub const FILE_DELETE: &str = "file:delete";
+/// The action that posts a file into a thread of a channel.
+pub const FILE_POST: &str = "file:post";
 
 /// The capability that lets a caller `action` (`READ`, `POST` or `REACT`) in the channel `name`:
 /// `urn:cap:slack:channel:{name}:{action}`.
@@ -386,6 +388,16 @@ pub fn descriptions() -> Vec<Meta> {
                 ("exists", "urn:cap:slack:channel:{name}:read"),
                 ("sink", "urn:cap:slack:channel:{name}:post"),
             ],
+        },
+        Meta {
+            resource: "urn:slack:channel:{name}:thread:{key}:file",
+            description: "The files of the thread `key` in the declared channel `name`. Writing \
+                an image or a PDF, as bytes or as `b3=` the hash of a file the channel holds, \
+                keeps it by its content, posts it in the thread (opening the thread when the key \
+                has none) and answers its address, `urn:slack:channel:{name}:file:b3:{hex}`. \
+                The same bytes in the same thread post once. `name=` is the filename Slack \
+                shows; the type always comes from the bytes. No text is posted with it.",
+            verbs: vec![("sink", "urn:cap:slack:channel:{name}:file:post")],
         },
         Meta {
             resource: "urn:slack:channel:{name}:thread:{key}:reaction:{reaction}",
@@ -1064,6 +1076,7 @@ mod tests {
             [
                 "urn:slack:channel:{name}",
                 "urn:slack:channel:{name}:thread:{key}",
+                "urn:slack:channel:{name}:thread:{key}:file",
                 "urn:slack:channel:{name}:thread:{key}:reaction:{reaction}",
                 "urn:slack:channel:{name}:inbox",
                 "urn:slack:channel:{name}:file:b3:{hex}",

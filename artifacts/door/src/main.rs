@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod config;
 #[cfg(test)]
 mod file_tests;
+#[cfg(test)]
+mod post_tests;
 mod serve;
 mod socket;
 mod web_api;
@@ -140,7 +142,13 @@ fn run(config: Config) -> ExitCode {
     let intray = serve::intray(spaces.clone());
     // Away from Slack from the start until the first `hello`.
     let link = serve::Link::starting(SystemTime::now(), SystemTime::now);
-    let kernel = Arc::new(serve::kernel_with(Arc::clone(&threads), spaces, declared, link.clone()));
+    let kernel = Arc::new(serve::kernel_with(
+        Arc::clone(&threads),
+        spaces,
+        declared,
+        link.clone(),
+        config.post_files.clone(),
+    ));
     let socket_path = config.state_dir.join("door.sock");
     println!("roc-slack-door: serving {}", socket_path.display());
     let serving = Arc::clone(&kernel);

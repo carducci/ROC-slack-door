@@ -39,7 +39,7 @@ pub enum ThreadError {
 
 /// Slack's transient failures are unavailable, carrying its retry-after; anything else is an
 /// error that names what Slack refused.
-fn from_transport(error: TransportError) -> ThreadError {
+pub(crate) fn from_transport(error: TransportError) -> ThreadError {
     match error {
         TransportError::RateLimited { retry_after_secs } => ThreadError::Unavailable {
             retry_after_secs: Some(retry_after_secs),
@@ -98,7 +98,7 @@ impl<T: SlackTransport> Threads<T> {
     }
 
     /// The Slack id of the declared channel `name`, or `no-channel`.
-    fn id_of(&self, name: &str) -> Result<String, ThreadError> {
+    pub(crate) fn id_of(&self, name: &str) -> Result<String, ThreadError> {
         self.channels
             .iter()
             .find(|(declared, _)| declared == name)
@@ -245,6 +245,12 @@ impl<T: SlackTransport> Threads<T> {
         self.transport
             .react(&thread.channel, &thread.ts, name, add)
             .map_err(from_transport)
+    }
+
+    /// The opening message's timestamp of the thread `key` names in channel id `channel`, if the
+    /// door opened one.
+    pub(crate) fn root_of(&self, channel: &str, key: &str) -> Option<String> {
+        self.threads.get(&slot(channel, key)).map(|thread| thread.ts.clone())
     }
 
     /// The key of the thread in channel id `channel` whose opening message has timestamp `ts`, if

@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 // The media types the door can confirm from a file's bytes, the ones its sniffer knows.
-use roc_slack_door::{Accepts, POSTABLE, SNIFFABLE};
+use roc_slack_door::{Accepts, DEFAULT_POST_MAX_BYTES, POSTABLE, SNIFFABLE};
 
 pub const BOT_TOKEN: &str = "SLACK_BOT_TOKEN";
 pub const APP_TOKEN: &str = "SLACK_APP_TOKEN";
@@ -16,9 +16,6 @@ pub const CHANNELS: &str = "SLACK_CHANNELS";
 pub const STATE_DIR: &str = "ROC_STATE_DIR";
 pub const POST_FILE_TYPES: &str = "SLACK_POST_FILE_TYPES";
 pub const POST_FILE_MAX_BYTES: &str = "SLACK_POST_FILE_MAX_BYTES";
-
-/// The most bytes an outgoing file may have when `SLACK_POST_FILE_MAX_BYTES` is unset: 10 MB.
-pub const DEFAULT_POST_FILE_MAX_BYTES: u64 = 10_485_760;
 
 /// Settings that no longer exist, each with what replaces it. Setting one is refused.
 const RETIRED: [(&str, &str); 3] = [
@@ -215,7 +212,7 @@ impl Config {
         let post_limit = value(POST_FILE_MAX_BYTES);
         let post_max_bytes = match post_limit.as_deref() {
             Some(v) => v.trim().parse::<u64>().ok().filter(|n| *n > 0),
-            None => Some(DEFAULT_POST_FILE_MAX_BYTES),
+            None => Some(DEFAULT_POST_MAX_BYTES),
         };
         if post_max_bytes.is_none() {
             problems.push(format!("{POST_FILE_MAX_BYTES} is not a positive number of bytes: fix {POST_FILE_MAX_BYTES}"));
