@@ -183,7 +183,7 @@ fn described(id: &str, resource: &str) -> Description {
 
 /// The named arguments the door reads on `resource`, declared so a client that routes named
 /// arguments by the `Meta` contract sends them: a sink's text or bytes as `content` (or `in`), and
-/// the file sink's `b3` and `name`. Every one is optional; the endpoint refuses what is missing.
+/// the file sink's `b3` and `name`, and the inbox's `match`, `tuple` and `state`. Every one is optional; the endpoint refuses what is missing.
 fn inputs_of(resource: &str) -> Vec<ArgSpec> {
     let content = || ArgSpec::new("content").optional();
     let pipe = || ArgSpec::new("in").optional().summary("The same as `content`, as a pipe fills it.");
@@ -200,6 +200,11 @@ fn inputs_of(resource: &str) -> Vec<ArgSpec> {
             ArgSpec::new("name")
                 .optional()
                 .summary("The file's name as Slack shows it; no slash, backslash or control character."),
+        ],
+        "urn:slack:channel:{name}:inbox" => vec![
+            ArgSpec::new("match").optional().summary("A SPARQL ASK or SELECT that picks the tuples to read or take."),
+            ArgSpec::new("tuple").optional().summary("The one tuple to read or take, by its address."),
+            ArgSpec::new("state").optional().summary("The intray state to read."),
         ],
         _ => Vec::new(),
     }
