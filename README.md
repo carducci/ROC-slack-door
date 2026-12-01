@@ -153,7 +153,9 @@ threads. A type the door can't detect (only those five), or a limit that isn't a
 of bytes, stops the start and names the setting. A caller holding
 `urn:cap:slack:channel:<name>:file:post` posts a file into a thread by writing its bytes to
 `urn:slack:channel:<name>:thread:<key>:file`, or `b3=<hex>` with no bytes for a file the channel
-already holds; `name=<shown-name>` is the filename Slack shows, and only that. The door checks the
+already holds; `name=<shown-name>` is the filename Slack shows, and only that, with the sniffed
+type's extension added when it doesn't end in it (`invoice.html` holding a PDF shows as
+`invoice.html.pdf`). The door checks the
 type and size from the bytes, keeps the file like a received one, uploads it (a key with no thread
 opens one) and answers `urn:slack:channel:<name>:file:b3:<hex>`. The same bytes in the same thread
 post once: each post is recorded in `files/<name>.posted.tsv` in the state directory.

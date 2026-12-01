@@ -399,7 +399,8 @@ pub fn descriptions() -> Vec<Meta> {
                 keeps it by its content, posts it in the thread (opening the thread when the key \
                 has none) and answers its address, `urn:slack:channel:{name}:file:b3:{hex}`. \
                 The same bytes in the same thread post once. `name=` is the filename Slack \
-                shows; the type always comes from the bytes. No text is posted with it.",
+                shows, given the sniffed type's extension when it lacks it; the type always \
+                comes from the bytes. No text is posted with it.",
             verbs: vec![("sink", "urn:cap:slack:channel:{name}:file:post")],
         },
         Meta {
