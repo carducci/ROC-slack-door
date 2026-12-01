@@ -6,7 +6,7 @@
 //! tab separated. A line is appended and synced after Slack completes the upload and before the
 //! post is answered; every record is read when the door starts. A crash between the two can post
 //! the same bytes twice once (design D4); its line, if half written, is the last one and has no
-//! line break, and is read as no post.
+//! line break, and is read as no post and cut from the file, so the next line starts clean.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -56,6 +56,12 @@ impl Posted {
             let text = fs::read_to_string(dir.join(&name))?;
             let posts = held.entry(channel.to_owned()).or_default();
             let complete = text.rsplit_once('\n').map_or("", |(lines, _)| lines);
+            let whole = text.rfind('\n').map_or(0, |at| at + 1);
+            if whole < text.len() {
+                let file = OpenOptions::new().write(true).open(dir.join(&name))?;
+                file.set_len(whole as u64)?;
+                file.sync_all()?;
+            }
             for line in complete.split('\n').filter(|l| !l.is_empty()) {
                 let fields: Vec<&str> = line.split('\t').collect();
                 let [key, id, file, time] = fields.as_slice() else {
