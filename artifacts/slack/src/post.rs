@@ -42,6 +42,16 @@ pub fn default_name(id: &ContentId, content_type: &str) -> String {
     format!("{}.{}", &hex["b3:".len().."b3:".len() + 8], extension(content_type))
 }
 
+/// Checks the name Slack is to show for a posted file, and returns it unchanged when it holds no
+/// `/`, `\` or control character: a name is for display and never a path.
+pub fn check_name(name: &str) -> Result<&str, Refusal> {
+    if name.chars().any(|c| matches!(c, '/' | '\\') || c.is_control()) {
+        Err(Refusal::BadName)
+    } else {
+        Ok(name)
+    }
+}
+
 /// Where the bytes of a posted file come from: the caller, or the files the channel holds. Never
 /// a path: the door reads nothing outside its own store for a post.
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +75,8 @@ impl Outbox {
     /// `channel`, for a caller holding `capability`, at `now` (Unix seconds), and answers the
     /// file's address, `urn:slack:channel:{channel}:file:b3:{hex}`. A key with no thread opens one
     /// with the file. Bytes this thread already posted are not posted again. A held file the
-    /// channel doesn't name is `no-file`.
+    /// channel doesn't name is `no-file`. Slack shows `name`, or one made from the hash and type.
+    #[allow(clippy::too_many_arguments)]
     pub fn post<T: SlackTransport>(
         &mut self,
         threads: &mut Threads<T>,
@@ -73,11 +84,13 @@ impl Outbox {
         channel: &str,
         key: &str,
         source: Source<'_>,
+        name: Option<&str>,
         now: u64,
     ) -> Result<String, ThreadError> {
         let channel_id = threads.id_of(channel)?;
         require(capability, channel, FILE_POST).map_err(ThreadError::Refused)?;
         check_key(key).map_err(ThreadError::Refused)?;
+        let name = name.filter(|n| !n.is_empty()).map(check_name).transpose().map_err(ThreadError::Refused)?;
         let held;
         let bytes = match source {
             Source::Bytes(bytes) => bytes,
@@ -96,7 +109,7 @@ impl Outbox {
         if self.posted.contains(channel, key, &id) {
             return Ok(address);
         }
-        let name = default_name(&id, content_type);
+        let name = name.map_or_else(|| default_name(&id, content_type), str::to_owned);
         let root = threads.root_of(&channel_id, key);
         let (file, ts) = upload(threads.transport_mut(), &channel_id, root.as_deref(), &name, bytes)
             .map_err(from_transport)?;

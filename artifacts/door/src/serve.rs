@@ -123,6 +123,10 @@ fn to_error(error: ThreadError) -> Error {
                 _ => "file-type-refused: the file's bytes are not a type the door posts".to_owned(),
             },
         },
+        ThreadError::Refused(Refusal::BadName) => Error::InvalidArgument {
+            name: "name".to_owned(),
+            detail: "bad-name: a file's name holds no `/`, `\\` or control character".to_owned(),
+        },
         ThreadError::Refused(Refusal::NotGranted(scope)) => {
             Error::Denied(format!("not-granted: this call needs `{scope}`").into())
         }
@@ -300,10 +304,14 @@ impl<T: SlackTransport + Send + 'static> Endpoint for ThreadFileEndpoint<T> {
             (None, false) => Source::Bytes(&bytes),
             (None, true) => return Err(Error::MissingArgument("content".to_owned())),
         };
+        let name = match inv.request.args.get("name") {
+            None => None,
+            Some(_) => Some(inv.inline_str("name")?),
+        };
         let mut threads = self.threads.lock().map_err(|_| poisoned())?;
         let mut outbox = self.outbox.lock().map_err(|_| poisoned())?;
         let address = outbox
-            .post(&mut threads, inv.capability, channel, key, source, unix_now())
+            .post(&mut threads, inv.capability, channel, key, source, name, unix_now())
             .map_err(to_error)?;
         Ok(ok_text(&address))
     }

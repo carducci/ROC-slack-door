@@ -35,7 +35,7 @@ pub use intake::{
     Accepts, FILES_NOT_ACCEPTED, FILE_TOO_LARGE, FILE_TYPE_REFUSED, FILE_UNAVAILABLE,
 };
 pub use objects::Objects;
-pub use post::{check_post, default_name, default_post_accepts, upload, Outbox, Source, DEFAULT_POST_MAX_BYTES};
+pub use post::{check_name, check_post, default_name, default_post_accepts, upload, Outbox, Source, DEFAULT_POST_MAX_BYTES};
 pub use posted::Posted;
 pub use sniff::{sniff, sniff_post, POSTABLE, SNIFFABLE};
 pub use threads::{is_slack_channel_id, Thread, ThreadError, Threads};
@@ -225,6 +225,8 @@ pub enum Refusal {
     FileTypeRefused,
     /// An outgoing file is larger than the outgoing limit.
     FileTooLarge,
+    /// A posted file's name holds a path separator or a control character.
+    BadName,
 }
 
 impl Refusal {
@@ -242,6 +244,7 @@ impl Refusal {
             Refusal::NoFile => "no-file",
             Refusal::FileTypeRefused => FILE_TYPE_REFUSED,
             Refusal::FileTooLarge => FILE_TOO_LARGE,
+            Refusal::BadName => "bad-name",
         }
     }
 }

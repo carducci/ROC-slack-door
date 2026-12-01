@@ -240,6 +240,56 @@ fn bytes_named_by_a_reference_are_bad_file_and_never_read() {
     assert!(threads.lock().unwrap().transport().uploads().is_empty());
 }
 
+fn post_named(kernel: &Kernel, channel: &str, key: &str, bytes: &[u8], name: &str) -> Result<Representation> {
+    let iri = format!("urn:slack:channel:{channel}:thread:{key}:file");
+    sink(kernel, &iri, bytes, &[("name", name)], &holding(&[(channel, "file:post")]))
+}
+
+/// Spec `files`, "A named mockup".
+#[test]
+fn a_named_mockup_is_shown_by_its_name_and_answers_its_hash_address() {
+    let (kernel, threads, _) = door("named");
+    let answer = text(post_named(&kernel, "fixme", "k", PNG, "mockup.png").unwrap());
+    assert_eq!(answer, address("fixme", PNG));
+    let threads = threads.lock().unwrap();
+    assert_eq!(threads.transport().uploads()[0].title, "mockup.png");
+    assert!(threads.transport().upload_calls()[0].starts_with("files.getUploadURLExternal mockup.png "));
+}
+
+/// Spec `files`, "No name".
+#[test]
+fn a_pdf_with_no_name_is_shown_by_eight_hex_digits_and_pdf() {
+    let (kernel, threads, _) = door("unnamed");
+    post_file(&kernel, "fixme", "k", PDF).unwrap();
+    let hex = ContentId::of(PDF).to_string()["b3:".len()..].to_owned();
+    assert_eq!(threads.lock().unwrap().transport().uploads()[0].title, format!("{}.pdf", &hex[..8]));
+    post_named(&kernel, "fixme", "k2", PNG, "").unwrap();
+    let hex = ContentId::of(PNG).to_string()["b3:".len()..].to_owned();
+    assert_eq!(threads.lock().unwrap().transport().uploads()[1].title, format!("{}.png", &hex[..8]), "an empty name is none");
+}
+
+#[test]
+fn a_name_never_decides_the_type() {
+    let (kernel, threads, _) = door("name-type");
+    post_named(&kernel, "fixme", "k", PNG, "report.pdf").unwrap();
+    let answer = text(post_named(&kernel, "fixme", "k2", PNG, "report.pdf").unwrap());
+    let request = Request::new(Verb::Source, Iri::parse(answer.trim_end()).unwrap());
+    let got = futures_executor::block_on(kernel.issue(request, &holding(&[("fixme", "file:read")]))).unwrap();
+    assert_eq!(got.repr_type.canonical(), "image/png");
+    assert_eq!(threads.lock().unwrap().transport().uploads()[0].title, "report.pdf");
+}
+
+#[test]
+fn a_name_with_a_path_separator_or_a_control_character_is_bad_name_and_nothing_is_kept() {
+    let (kernel, threads, dir) = door("bad-name");
+    for name in ["../mockup.png", "a/b.png", "a\\b.png", "mock\nup.png", "tab\t.png", "bell\u{7}.png", "c1\u{85}.png"] {
+        let err = post_named(&kernel, "fixme", "k", PNG, name).unwrap_err();
+        assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("bad-name")), "{name:?}: {err:?}");
+    }
+    assert!(threads.lock().unwrap().transport().uploads().is_empty());
+    assert!(!dir.join("files/fixme.tsv").exists(), "nothing is indexed");
+}
+
 #[test]
 fn a_door_restarted_over_the_same_state_reads_its_posted_record() {
     let (kernel, threads, dir) = door("restart-quick");
