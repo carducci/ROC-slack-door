@@ -23,4 +23,4 @@ Builds on `channel-files` (archived): the object store, the per-channel index an
 
 - [x] 4.1 Tests for every scenario in this change's specs, against the fake Slack, including the restart between two posts and the ELF named `report.pdf`
 - [x] 4.2 The README runbook: `files:write` in the app manifest, the two outgoing settings and their defaults, the `file:post` grant
-- [ ] 4.3 `python3 scripts/test.py` passes, and `openspec validate door-files-out --strict`
+- [x] 4.3 `python3 scripts/test.py` passes, and `openspec validate door-files-out --strict`
