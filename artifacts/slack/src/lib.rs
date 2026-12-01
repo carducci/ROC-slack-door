@@ -21,6 +21,7 @@ mod files;
 mod inbox;
 mod intake;
 mod objects;
+mod post;
 mod seen;
 mod sniff;
 mod threads;
@@ -33,7 +34,8 @@ pub use intake::{
     Accepts, FILES_NOT_ACCEPTED, FILE_TOO_LARGE, FILE_TYPE_REFUSED, FILE_UNAVAILABLE,
 };
 pub use objects::Objects;
-pub use sniff::{sniff, POSTABLE, SNIFFABLE};
+pub use post::check_post;
+pub use sniff::{sniff, sniff_post, POSTABLE, SNIFFABLE};
 pub use threads::{is_slack_channel_id, Thread, ThreadError, Threads};
 
 /// What the door asks of Slack. The real implementation speaks the Web API and Socket Mode;
@@ -199,6 +201,10 @@ pub enum Refusal {
     BadFile,
     /// The channel never received a file by that name.
     NoFile,
+    /// An outgoing file's bytes are not one of the outgoing types.
+    FileTypeRefused,
+    /// An outgoing file is larger than the outgoing limit.
+    FileTooLarge,
 }
 
 impl Refusal {
@@ -214,6 +220,8 @@ impl Refusal {
             Refusal::NoChannel(_) => "no-channel",
             Refusal::BadFile => "bad-file",
             Refusal::NoFile => "no-file",
+            Refusal::FileTypeRefused => FILE_TYPE_REFUSED,
+            Refusal::FileTooLarge => FILE_TOO_LARGE,
         }
     }
 }

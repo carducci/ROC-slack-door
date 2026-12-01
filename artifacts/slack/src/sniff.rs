@@ -4,6 +4,7 @@
 //! The signatures come from `ikigai-sniff`, narrowed to the image types a channel may list:
 //! anything else it answers (text, JSON, PDF, `application/octet-stream`) has no type here and
 //! is refused. ikigai-sniff 0.6 has no WebP signature, so that one is checked here until it does.
+//! An outgoing file may also be a PDF (`sniff_post`), known by its `%PDF-` signature.
 
 /// The media types `sniff` can confirm.
 pub const SNIFFABLE: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -19,6 +20,15 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     }
     let media = ikigai_sniff::sniff(bytes);
     SNIFFABLE.into_iter().find(|t| *t == media)
+}
+
+/// The media type an outgoing file's `bytes` begin as, if it is one of `POSTABLE`: what `sniff`
+/// confirms, or PDF by its `%PDF-` signature.
+pub fn sniff_post(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    sniff(bytes)
 }
 
 #[cfg(test)]
@@ -41,6 +51,24 @@ mod tests {
         assert_eq!(sniff(b"\x89PNG"), None, "a truncated signature");
         assert_eq!(sniff(b"RIFF\0\0\0\0WAVE"), None, "a RIFF that is not WebP");
         assert_eq!(sniff(b""), None);
+    }
+
+    #[test]
+    fn an_outgoing_pdf_is_known_by_its_signature_and_intake_still_refuses_it() {
+        let pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj";
+        assert_eq!(sniff_post(pdf), Some("application/pdf"));
+        assert_eq!(sniff(pdf), None, "intake narrows to the image types");
+        assert_eq!(sniff_post(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Some("image/png"));
+        assert_eq!(sniff_post(b"%PDF"), None, "a truncated signature");
+        assert_eq!(sniff_post(b"\x7fELF\x02\x01\x01\0report.pdf"), None);
+        assert_eq!(sniff_post(b"PK\x03\x04"), None, "a zip");
+    }
+
+    #[test]
+    fn every_outgoing_type_it_confirms_is_postable() {
+        for bytes in [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff", b"GIF87a", b"RIFF0000WEBP", b"%PDF-1.4"] {
+            assert!(POSTABLE.contains(&sniff_post(bytes).unwrap()));
+        }
     }
 
     #[test]

@@ -115,6 +115,13 @@ fn to_error(error: ThreadError) -> Error {
         ThreadError::Refused(Refusal::NoFile) => {
             Error::NotFound("no-file: this channel never received that file".to_owned())
         }
+        ThreadError::Refused(refusal @ (Refusal::FileTypeRefused | Refusal::FileTooLarge)) => Error::InvalidArgument {
+            name: "content".to_owned(),
+            detail: match refusal {
+                Refusal::FileTooLarge => "file-too-large: the file is over the door's outgoing limit".to_owned(),
+                _ => "file-type-refused: the file's bytes are not a type the door posts".to_owned(),
+            },
+        },
         ThreadError::Refused(Refusal::NotGranted(scope)) => {
             Error::Denied(format!("not-granted: this call needs `{scope}`").into())
         }

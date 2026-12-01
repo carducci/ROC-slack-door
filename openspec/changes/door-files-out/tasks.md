@@ -5,7 +5,7 @@ Builds on `channel-files` (archived): the object store, the per-channel index an
 ## 1. Settings and the sniffer (`door`, `slack`)
 
 - [x] 1.1 Parse `SLACK_POST_FILE_TYPES` and `SLACK_POST_FILE_MAX_BYTES` with the defaults, refusing a start on an undetectable type or a bad limit, naming the setting (The host sets what files may go out)
-- [ ] 1.2 Let the outgoing check accept `application/pdf` by its `%PDF-` signature, leaving each channel's intake list as it is (An outgoing file's type and size come from its bytes)
+- [x] 1.2 Let the outgoing check accept `application/pdf` by its `%PDF-` signature, leaving each channel's intake list as it is (An outgoing file's type and size come from its bytes)
 
 ## 2. The upload (`slack`)
 
