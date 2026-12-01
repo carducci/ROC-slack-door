@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use ikigai_core::{
-    ArgRef, Capability, Description, Endpoint, EndpointSpace, Error, Fallback, Invocation, Iri,
+    ActionSpec, ArgRef, ArgSpec, Capability, Description, Endpoint, EndpointSpace, Error, Fallback, Invocation, Iri,
     Kernel, Representation, Request, Result, ReprType, Space, UriTemplate, Verb,
 };
 use roc_slack_door::{
@@ -175,7 +175,54 @@ fn described(id: &str, resource: &str) -> Description {
             other => unreachable!("`{other}` is not a verb the door describes"),
         });
     }
+    for input in inputs_of(resource) {
+        description = description.input(input);
+    }
+    if resource == INBOX {
+        description = description
+            .action(inbox_action(Verb::Source).input(ArgSpec::new("state").optional().summary("The intray state to read.")))
+            .action(inbox_action(Verb::Delete).input(
+                ArgSpec::new("content")
+                    .optional()
+                    .summary("The tuple to take, by its id, as an engine's `delete <inbox> <id>` or a pipe carries it."),
+            ));
+    }
     description
+}
+
+/// The inbox's address, as its `Meta` names it.
+const INBOX: &str = "urn:slack:channel:{name}:inbox";
+
+/// An inbox verb's contract with the arguments both verbs read. The intray's own contract is per
+/// verb, so `state` belongs to a read and `content` to a take, and neither is declared flat.
+fn inbox_action(verb: Verb) -> ActionSpec {
+    ActionSpec::new(verb)
+        .input(ArgSpec::new("match").optional().summary("A SPARQL ASK or SELECT that picks the tuples to read or take."))
+        .input(ArgSpec::new("tuple").optional().summary("The one tuple to read or take, by its address."))
+}
+
+/// The named arguments the door reads on `resource`, declared so a client that routes named
+/// arguments by the `Meta` contract sends them: a sink's text or bytes as `content` (or `in`), and
+/// the file sink's `b3` and `name`, and, per verb, the inbox's `match`, `tuple`, `state` (a read) and `content` (a take). Every one is optional; the endpoint refuses what is missing.
+fn inputs_of(resource: &str) -> Vec<ArgSpec> {
+    let content = || ArgSpec::new("content").optional();
+    let pipe = || ArgSpec::new("in").optional().summary("The same as `content`, as a pipe fills it.");
+    match resource {
+        "urn:slack:channel:{name}" | "urn:slack:channel:{name}:thread:{key}" => {
+            vec![content().summary("The message text to post.").reads_body(), pipe().reads_body()]
+        }
+        "urn:slack:channel:{name}:thread:{key}:file" => vec![
+            content().summary("The bytes of the file to post: an image or a PDF. Empty beside `b3`.").reads_body(),
+            pipe().reads_body(),
+            ArgSpec::new("b3").optional().summary(
+                "Post a file the channel already holds, by its address: 64 lowercase hex digits, with or without `b3:`.",
+            ),
+            ArgSpec::new("name")
+                .optional()
+                .summary("The file's name as Slack shows it; no slash, backslash or control character."),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 /// `urn:slack:channel:{name}:thread:{key}`: sourcing reads the conversation, sinking posts to it.
@@ -635,13 +682,10 @@ impl ikigai_core::MetaRenderer for JsonMeta {
     fn render(&self, description: &Description, target: &ReprType) -> Result<Representation> {
         let verbs: Vec<String> = description.verbs.iter().map(|verb| format!("{verb:?}")).collect();
         let bytes = match target.media_type.as_str() {
-            "application/json" => serde_json::json!({
-                "id": description.id,
-                "title": description.title,
-                "summary": description.summary,
-                "verbs": verbs,
-            })
-            .to_string(),
+            // The whole `Description`, which a client reads for its `inputs`: the named arguments
+            // it will route to the door.
+            "application/json" => serde_json::to_string(description)
+                .map_err(|e| ikigai_core::Error::Endpoint(format!("the door's Meta is not JSON: {e}")))?,
             "text/turtle" => {
                 let verbs: Vec<String> = verbs.iter().map(|verb| literal(verb)).collect();
                 // A predicate with no object is not Turtle: a description with no verbs has no `ik:verb`.
@@ -826,6 +870,41 @@ mod tests {
             assert!(summary.contains(meta.description), "{iri} is described as {answer}");
             assert!(!answer.contains("xoxb-") && !answer.contains("xapp-"), "{iri}: {answer}");
         }
+    }
+
+    /// The client routes a named argument only when the resource's `Meta` is a JSON `Description`
+    /// that declares it (`inputs`). So each resource answers one the client's own parser reads, and
+    /// the file sink declares `b3` and `name`: a call with them passes the contract's own check.
+    #[test]
+    fn every_resource_answers_meta_as_a_description_declaring_the_arguments_it_reads() {
+        let (kernel, _threads) = door("meta-contract");
+        let describe = |iri: &str| -> Description {
+            let request = Request::new(Verb::Meta, Iri::parse(iri).unwrap())
+                .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+            let answer = futures_executor::block_on(kernel.issue(request, &Capability::root())).unwrap();
+            serde_json::from_slice(&answer.bytes)
+                .unwrap_or_else(|e| panic!("{iri}: Meta is not a Description: {e}: {}", String::from_utf8_lossy(&answer.bytes)))
+        };
+        for iri in [
+            "urn:slack:channel:gonk-chat",
+            "urn:slack:channel:gonk-chat:thread:k",
+            "urn:slack:channel:gonk-chat:thread:k:file",
+            "urn:slack:channel:gonk-chat:thread:k:reaction:tada",
+            "urn:slack:channel:gonk-chat:inbox",
+            "urn:slack:channel:gonk-chat:file:b3:0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            describe(iri);
+        }
+        let file = describe("urn:slack:channel:gonk-chat:thread:k:file");
+        let names: Vec<&str> = file.inputs.iter().map(|input| input.name.as_str()).collect();
+        for wanted in ["content", "b3", "name"] {
+            assert!(names.contains(&wanted), "the file sink declares {names:?}, not {wanted}");
+        }
+        let sink = &file.action_specs()[0];
+        let call = ikigai_core::ProposedArgs::parse(&format!("b3={}&name=cat.png", "0".repeat(64)));
+        assert!(sink.check(&call).is_empty(), "{:?}", sink.check(&call));
+        let thread = describe("urn:slack:channel:gonk-chat:thread:k");
+        assert!(thread.inputs.iter().any(|input| input.name == "content"));
     }
 
     /// What the door's kernel answers as Turtle is Turtle: a `Meta` with no `as` (the kernel's
