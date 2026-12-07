@@ -95,6 +95,11 @@ impl Inbox {
         Self::open_channels(state_dir, bot_user, &[(String::new(), channel.to_owned(), allowed)])
     }
 
+    /// Names the Slack user that is the door's own bot, whom no inbox delivers from.
+    pub fn set_bot_user(&mut self, bot_user: &str) {
+        self.bot_user = bot_user.to_owned();
+    }
+
     /// An inbox for each declared channel, a (name, Slack id, speakers) triple, delivering from a
     /// channel only what that channel's speakers say. The ids of delivered events are kept in
     /// `state_dir`.

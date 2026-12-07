@@ -25,9 +25,40 @@ use socket::Heard;
 /// How often the inbox loop takes what Socket Mode has heard.
 const POLL: Duration = Duration::from_millis(200);
 
+/// How long the door waits to ask Slack again who its bot is, after an answer it could not use.
+const ASK_AGAIN: Duration = Duration::from_secs(10);
+
 /// The time now, in Unix seconds.
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+/// Tells the inbox which Slack user is the door's own bot, once, from `ask` (`auth.test`). True
+/// when the bot is known. Until it is, the door takes nothing in: a speaker list that names the
+/// bot would loop the door's own posts back into the inbox.
+fn learn_bot(
+    bot: &mut Option<String>,
+    inbox: &mut Inbox,
+    ask: impl FnOnce() -> Result<String, String>,
+) -> bool {
+    if bot.is_some() {
+        return true;
+    }
+    match ask() {
+        Ok(user) if !user.is_empty() => {
+            inbox.set_bot_user(&user);
+            *bot = Some(user);
+            true
+        }
+        Ok(_) => {
+            eprintln!("roc-slack-door: auth.test named no bot user; taking nothing in");
+            false
+        }
+        Err(why) => {
+            eprintln!("roc-slack-door: cannot learn the bot's user id ({why}); taking nothing in");
+            false
+        }
+    }
 }
 
 /// Takes in what Socket Mode heard, in order, at `now` (Unix seconds), and returns what it
@@ -161,7 +192,27 @@ fn run(config: Config) -> ExitCode {
         std::process::exit(1);
     });
 
+    let mut bot: Option<String> = None;
+    let mut last_asked: Option<std::time::Instant> = None;
     loop {
+        if bot.is_none() {
+            // Ask Slack at most every ten seconds; what it heard waits meanwhile.
+            if last_asked.map_or(true, |at| at.elapsed() >= ASK_AGAIN) {
+                last_asked = Some(std::time::Instant::now());
+                let api = match threads.lock() {
+                    Ok(threads) => threads,
+                    Err(_) => {
+                        eprintln!("roc-slack-door: the thread map is poisoned; stopping");
+                        return ExitCode::from(1);
+                    }
+                };
+                learn_bot(&mut bot, &mut inbox, || api.transport().bot_user_id());
+            }
+            if bot.is_none() {
+                thread::sleep(POLL);
+                continue;
+            }
+        }
         let deliveries = {
             let mut threads = match threads.lock() {
                 Ok(threads) => threads,
@@ -207,6 +258,31 @@ mod tests {
             Delivery::Message { text, .. } => text,
             Delivery::Reaction { name, .. } => name,
         }
+    }
+
+    #[test]
+    fn a_bot_listed_as_a_speaker_is_in_no_inbox_once_the_door_has_learned_who_it_is() {
+        let dir = std::env::temp_dir().join(format!("roc-door-own-bot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let named = [("gonk-chat".to_owned(), "C1".to_owned())];
+        let mut threads = Threads::open_channels(&dir, &named, FakeSlack::new()).unwrap();
+        let speaking = [("gonk-chat".to_owned(), "C1".to_owned(), vec!["U1".to_owned(), "UBOT".to_owned()])];
+        let mut inbox = Inbox::open_channels(&dir, "", &speaking).unwrap();
+        let mut bot = None;
+        assert!(!learn_bot(&mut bot, &mut inbox, || Err("not_authed".to_owned())));
+        assert!(learn_bot(&mut bot, &mut inbox, || Ok("UBOT".to_owned())));
+        let own = Event::Message {
+            id: "Ev1".to_owned(),
+            channel: "C1".to_owned(),
+            user: "UBOT".to_owned(),
+            ts: format!("{}.000100", BEFORE),
+            thread: None,
+            text: "the door's own post".to_owned(),
+            files: Vec::new(),
+        };
+        let link = serve::Link::connected();
+        let delivered = take_in(vec![Heard::Event(own)], &link, &mut inbox, &mut threads, BEFORE);
+        assert!(delivered.is_empty(), "{delivered:?}");
     }
 
     #[test]

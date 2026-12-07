@@ -52,6 +52,12 @@ impl WebApi {
         answered(response)
     }
 
+    /// The Slack user id of the door's own bot, from `auth.test`.
+    pub fn bot_user_id(&self) -> Result<String, String> {
+        let answer = self.call("auth.test", json!({})).map_err(|e| format!("{e:?}"))?;
+        Ok(answer["user_id"].as_str().unwrap_or_default().to_owned())
+    }
+
     /// What the Socket Mode connection has heard since the last call, in order: each `hello`,
     /// each lost connection and each event.
     pub fn take_heard(&mut self) -> Vec<Heard> {
