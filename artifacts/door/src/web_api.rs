@@ -356,6 +356,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_bot_token_post_with_a_user_and_a_bot_id_is_a_bot() {
+        let value = json!({ "ts": "1700000100.000002", "user": "U0BOTUSER", "bot_id": "B1", "app_id": "A1", "text": "Fixed" });
+        assert!(message_from(&value).unwrap().bot);
+    }
+
+    #[test]
     fn a_bot_message_has_its_bot_id_as_the_author() {
         let value = json!({ "ts": "1700000000.000100", "bot_id": "B1", "text": "Opening" });
         let message = message_from(&value).unwrap();
