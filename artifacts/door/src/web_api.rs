@@ -132,9 +132,10 @@ fn answer(value: Value) -> Result<Value, TransportError> {
 fn message_from(value: &Value) -> Option<Message> {
     let ts = value["ts"].as_str()?.to_owned();
     let text = value["text"].as_str().unwrap_or_default().to_owned();
-    let (user, bot) = match value["user"].as_str() {
-        Some(user) => (user.to_owned(), false),
-        None => (value["bot_id"].as_str()?.to_owned(), true),
+    let bot = value["bot_id"].as_str().is_some();
+    let user = match value["user"].as_str() {
+        Some(user) => user.to_owned(),
+        None => value["bot_id"].as_str()?.to_owned(),
     };
     let subtype = subtype_of(value);
     Some(Message { ts, user, bot, text, subtype, files: files_of(value) })
