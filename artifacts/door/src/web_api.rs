@@ -132,9 +132,10 @@ fn answer(value: Value) -> Result<Value, TransportError> {
 fn message_from(value: &Value) -> Option<Message> {
     let ts = value["ts"].as_str()?.to_owned();
     let text = value["text"].as_str().unwrap_or_default().to_owned();
-    let (user, bot) = match value["user"].as_str() {
-        Some(user) => (user.to_owned(), false),
-        None => (value["bot_id"].as_str()?.to_owned(), true),
+    let bot = value["bot_id"].as_str().is_some();
+    let user = match value["user"].as_str() {
+        Some(user) => user.to_owned(),
+        None => value["bot_id"].as_str()?.to_owned(),
     };
     let subtype = subtype_of(value);
     Some(Message { ts, user, bot, text, subtype, files: files_of(value) })
@@ -354,6 +355,12 @@ impl SlackTransport for WebApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bot_token_post_with_a_user_and_a_bot_id_is_a_bot() {
+        let value = json!({ "ts": "1700000100.000002", "user": "U0BOTUSER", "bot_id": "B1", "app_id": "A1", "text": "Fixed" });
+        assert!(message_from(&value).unwrap().bot);
+    }
 
     #[test]
     fn a_bot_message_has_its_bot_id_as_the_author() {
