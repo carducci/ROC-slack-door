@@ -16,8 +16,9 @@ use tungstenite::{Message, WebSocket};
 const OPEN_URL: &str = "https://slack.com/api/apps.connections.open";
 const MAX_BACKOFF_SECS: u64 = 60;
 /// How long the door waits for any word from Slack before it pings, and again for the answer.
-/// A dead connection is given up within twice this.
-const QUIET: Duration = Duration::from_secs(30);
+/// A dead connection is given up within twice this, so that with the first backoff the new one
+/// opens inside a minute.
+const QUIET: Duration = Duration::from_secs(25);
 
 /// What Socket Mode tells the main loop, in the order it happened, so an event is never taken
 /// before the `hello` that preceded it.

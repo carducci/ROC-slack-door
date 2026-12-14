@@ -12,9 +12,9 @@ service was restarted by hand (Pax session, 2026-12-13).
 ## What Changes
 
 - **No wait on Slack is unbounded.** The request for a connection URL, the TCP connect, the TLS
-  and WebSocket handshakes, and every read and write on the connection time out after 30 seconds.
-- **Silence is checked.** After 30 seconds with no frame from Slack the door sends a WebSocket
-  ping. Any frame, the pong included, is word from Slack. A second 30 seconds with none and the
+  and WebSocket handshakes, and every read and write on the connection time out after 25 seconds.
+- **Silence is checked.** After 25 seconds with no frame from Slack the door sends a WebSocket
+  ping. Any frame, the pong included, is word from Slack. A second 25 seconds with none and the
   door gives the connection up, logs `connection lost: no word from Slack, and no answer to a
   ping`, and reconnects the way it does after any lost connection, catch-up included.
 
