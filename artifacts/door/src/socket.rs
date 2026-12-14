@@ -282,6 +282,27 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_connection_is_given_up_and_a_new_one_opened_within_a_minute() {
+        // door-hears-silence, "The other end is gone and nothing says so": within a minute the
+        // door logs the connection as lost and opens a new one. `listen` gives up no sooner than
+        // two waits of quiet after the last frame (measured here at a tenth of a second), and
+        // `run` then sleeps `backoff(0)` before it opens the next connection.
+        let mut socket = slack_that(|server| {
+            thread::sleep(Duration::from_secs(3));
+            drop(server);
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        assert!(listen(&mut socket, &tx, &mut 0).is_err());
+        assert!(began.elapsed() >= Duration::from_millis(200), "given up after {:?}", began.elapsed());
+        let earliest_new_connection = QUIET * 2 + backoff(0);
+        assert!(
+            earliest_new_connection <= Duration::from_secs(60),
+            "a silent connection is replaced {earliest_new_connection:?} after its last frame, not within a minute"
+        );
+    }
+
+    #[test]
     fn the_backoff_doubles_from_one_second_and_stops_at_a_minute() {
         assert_eq!(backoff(0), Duration::from_secs(1));
         assert_eq!(backoff(3), Duration::from_secs(8));
