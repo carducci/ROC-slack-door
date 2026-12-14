@@ -16,8 +16,9 @@ use tungstenite::{Message, WebSocket};
 const OPEN_URL: &str = "https://slack.com/api/apps.connections.open";
 const MAX_BACKOFF_SECS: u64 = 60;
 /// How long the door waits for any word from Slack before it pings, and again for the answer.
-/// A dead connection is given up within twice this.
-const QUIET: Duration = Duration::from_secs(30);
+/// A dead connection is given up within twice this, so that with the first backoff the new one
+/// opens inside a minute.
+const QUIET: Duration = Duration::from_secs(25);
 
 /// What Socket Mode tells the main loop, in the order it happened, so an event is never taken
 /// before the `hello` that preceded it.
@@ -279,6 +280,27 @@ mod tests {
         });
         let (tx, _rx) = std::sync::mpsc::channel();
         assert_eq!(listen(&mut socket, &tx, &mut 0), Ok(()));
+    }
+
+    #[test]
+    fn a_silent_connection_is_given_up_and_a_new_one_opened_within_a_minute() {
+        // door-hears-silence, "The other end is gone and nothing says so": within a minute the
+        // door logs the connection as lost and opens a new one. `listen` gives up no sooner than
+        // two waits of quiet after the last frame (measured here at a tenth of a second), and
+        // `run` then sleeps `backoff(0)` before it opens the next connection.
+        let mut socket = slack_that(|server| {
+            thread::sleep(Duration::from_secs(3));
+            drop(server);
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        assert!(listen(&mut socket, &tx, &mut 0).is_err());
+        assert!(began.elapsed() >= Duration::from_millis(200), "given up after {:?}", began.elapsed());
+        let earliest_new_connection = QUIET * 2 + backoff(0);
+        assert!(
+            earliest_new_connection <= Duration::from_secs(60),
+            "a silent connection is replaced {earliest_new_connection:?} after its last frame, not within a minute"
+        );
     }
 
     #[test]
