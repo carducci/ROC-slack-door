@@ -3,16 +3,21 @@
 //! the events it hears into `Event`s, and reconnects with backoff when the connection drops.
 //! Nothing here prints a token or the connection's URL, which carries a ticket.
 
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use roc_slack_door::{Event, SlackFile};
 use serde_json::{json, Value};
-use tungstenite::Message;
+use tungstenite::{Message, WebSocket};
 
 const OPEN_URL: &str = "https://slack.com/api/apps.connections.open";
 const MAX_BACKOFF_SECS: u64 = 60;
+/// How long the door waits for any word from Slack before it pings, and again for the answer.
+/// A dead connection is given up within twice this.
+const QUIET: Duration = Duration::from_secs(30);
 
 /// What Socket Mode tells the main loop, in the order it happened, so an event is never taken
 /// before the `hello` that preceded it.
@@ -57,10 +62,68 @@ fn connect_and_listen(
     attempt: &mut u32,
 ) -> Result<(), String> {
     let url = open_url(app_token)?;
-    let (mut socket, _) = tungstenite::connect(url.as_str())
+    let stream = dial(&url, QUIET)?;
+    let (mut socket, _) = tungstenite::client_tls(url.as_str(), stream)
         .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+    listen(&mut socket, heard, attempt)
+}
+
+/// A TCP connection to the host of `url`, on which no connect, read or write waits longer than
+/// `quiet`. Without that a connection whose other end has gone (the machine's address changed,
+/// a network that drops packets) is read forever: the door stays up and hears nothing.
+fn dial(url: &str, quiet: Duration) -> Result<TcpStream, String> {
+    let uri: tungstenite::http::Uri = url
+        .parse()
+        .map_err(|_| "the connection URL is not a URL".to_owned())?;
+    let host = uri.host().ok_or("the connection URL names no host")?;
+    let port = uri.port_u16().unwrap_or(443);
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("the WebSocket host did not resolve: {e}"))?;
+    let mut last = "the WebSocket host has no address".to_owned();
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, quiet) {
+            Ok(stream) => {
+                stream
+                    .set_read_timeout(Some(quiet))
+                    .and_then(|()| stream.set_write_timeout(Some(quiet)))
+                    .map_err(|e| format!("the connection takes no timeout: {e}"))?;
+                return Ok(stream);
+            }
+            Err(e) => last = format!("TCP connect failed: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// Listens on an open connection until it drops. The stream under `socket` must time its reads
+/// out (see `dial`): a read that times out is silence, not an error. After one silent wait the
+/// door pings Slack; any frame at all, the pong included, is word from Slack. A second silent
+/// wait in a row means nobody is there, and the connection is given up so `run` opens a new one.
+fn listen<S: Read + Write>(
+    socket: &mut WebSocket<S>,
+    heard: &Sender<Heard>,
+    attempt: &mut u32,
+) -> Result<(), String> {
+    let mut asked = false;
     loop {
-        let message = socket.read().map_err(|e| format!("read failed: {e}"))?;
+        let message = match socket.read() {
+            Ok(message) => {
+                asked = false;
+                message
+            }
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if asked {
+                    return Err("no word from Slack, and no answer to a ping".to_owned());
+                }
+                socket
+                    .send(Message::Ping(Vec::new()))
+                    .map_err(|e| format!("ping failed: {e}"))?;
+                asked = true;
+                continue;
+            }
+            Err(e) => return Err(format!("read failed: {e}")),
+        };
         let Message::Text(text) = message else {
             continue;
         };
@@ -92,6 +155,7 @@ fn connect_and_listen(
 /// Asks Slack for a connection URL with the app-level token.
 fn open_url(app_token: &str) -> Result<String, String> {
     let answer = ureq::post(OPEN_URL)
+        .timeout(QUIET)
         .set("Authorization", &format!("Bearer {app_token}"))
         .call()
         .map_err(|e| format!("apps.connections.open failed: {e}"))?;
@@ -164,6 +228,58 @@ pub(crate) fn files_of(event: &Value) -> Vec<SlackFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A WebSocket server on a local port that says `hello` and then does `then` with its side
+    /// of the connection; the door's side of it, dialled with a tenth of a second of quiet.
+    fn slack_that(then: impl FnOnce(WebSocket<TcpStream>) + Send + 'static) -> WebSocket<TcpStream> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut server = tungstenite::accept(stream).unwrap();
+            let hello = json!({ "type": "hello" }).to_string();
+            server.send(Message::Text(hello)).unwrap();
+            then(server);
+        });
+        let url = format!("ws://127.0.0.1:{port}/");
+        let stream = dial(&url, Duration::from_millis(100)).unwrap();
+        tungstenite::client(url.as_str(), stream).unwrap().0
+    }
+
+    #[test]
+    fn a_connection_that_goes_silent_and_answers_no_ping_is_given_up() {
+        // The other end stays connected and never reads, so it never answers the door's ping:
+        // what a connection looks like after the machine's address changed under it.
+        let mut socket = slack_that(|server| {
+            thread::sleep(Duration::from_secs(3));
+            drop(server);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        let ended = listen(&mut socket, &tx, &mut 5);
+        assert_eq!(ended, Err("no word from Slack, and no answer to a ping".to_owned()));
+        assert!(began.elapsed() < Duration::from_secs(2), "given up after {:?}", began.elapsed());
+        assert_eq!(rx.try_recv(), Ok(Heard::Connected));
+    }
+
+    #[test]
+    fn a_quiet_connection_that_answers_the_ping_is_kept() {
+        // Nothing is said for several waits, but each ping is answered; then Slack asks for a
+        // reconnect, which the door hears because it never gave the connection up.
+        let mut socket = slack_that(|mut server| {
+            server.get_mut().set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let until = std::time::Instant::now() + Duration::from_millis(450);
+            while std::time::Instant::now() < until {
+                let _ = server.read(); // answers a ping with a pong
+                let _ = server.flush();
+            }
+            let bye = json!({ "type": "disconnect" }).to_string();
+            server.send(Message::Text(bye)).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert_eq!(listen(&mut socket, &tx, &mut 0), Ok(()));
+    }
 
     #[test]
     fn the_backoff_doubles_from_one_second_and_stops_at_a_minute() {
