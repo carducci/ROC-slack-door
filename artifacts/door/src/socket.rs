@@ -303,6 +303,60 @@ mod tests {
         );
     }
 
+    /// A text frame as a server sends it (unmasked), for a test that writes it a byte at a time.
+    fn text_frame(text: &str) -> Vec<u8> {
+        let mut frame = vec![0x81, 126];
+        frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        frame.extend_from_slice(text.as_bytes());
+        frame
+    }
+
+    #[test]
+    fn a_handshake_that_trickles_and_never_finishes_is_given_up() {
+        // door-hears-silence: "the handshakes ... MUST time out". The other end answers the
+        // upgrade a byte at a time and never finishes it; each read gets a byte inside the quiet,
+        // so a timeout on each read alone never fires, and the door waits as long as it trickles.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nX-Slow: ");
+            for _ in 0..60 {
+                if stream.write_all(b"a").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let url = format!("ws://127.0.0.1:{port}/");
+        let began = std::time::Instant::now();
+        let stream = dial(&url, Duration::from_millis(100)).unwrap();
+        let _ = tungstenite::client_tls(url.as_str(), stream);
+        assert!(began.elapsed() < Duration::from_secs(1), "the handshake ran {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_connection_that_trickles_one_frame_and_answers_no_ping_is_given_up() {
+        // door-hears-silence: when the connection "has carried no frame from Slack" for the quiet
+        // the door MUST ping, and after a further quiet with no frame give it up. Here no frame
+        // completes and no ping is answered, but a byte arrives inside each quiet, so `listen`
+        // never sees a read time out and keeps the connection until the other end drops it.
+        let mut socket = slack_that(|mut server| {
+            let frame = text_frame(&"x".repeat(1000));
+            for byte in &frame[..64] {
+                if server.get_mut().write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        assert!(listen(&mut socket, &tx, &mut 0).is_err());
+        assert!(began.elapsed() < Duration::from_secs(1), "given up after {:?}", began.elapsed());
+    }
+
     #[test]
     fn the_backoff_doubles_from_one_second_and_stops_at_a_minute() {
         assert_eq!(backoff(0), Duration::from_secs(1));
