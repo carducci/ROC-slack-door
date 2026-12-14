@@ -7,7 +7,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use roc_slack_door::{Event, SlackFile};
 use serde_json::{json, Value};
@@ -70,9 +70,9 @@ fn connect_and_listen(
 }
 
 /// A TCP connection to the host of `url`, on which no connect, read or write waits longer than
-/// `quiet`. Without that a connection whose other end has gone (the machine's address changed,
+/// `quiet`, and no `quiet` passes with one read unfinished (see `Quiet`). Without that a connection whose other end has gone (the machine's address changed,
 /// a network that drops packets) is read forever: the door stays up and hears nothing.
-fn dial(url: &str, quiet: Duration) -> Result<TcpStream, String> {
+fn dial(url: &str, quiet: Duration) -> Result<Quiet, String> {
     let uri: tungstenite::http::Uri = url
         .parse()
         .map_err(|_| "the connection URL is not a URL".to_owned())?;
@@ -89,12 +89,60 @@ fn dial(url: &str, quiet: Duration) -> Result<TcpStream, String> {
                     .set_read_timeout(Some(quiet))
                     .and_then(|()| stream.set_write_timeout(Some(quiet)))
                     .map_err(|e| format!("the connection takes no timeout: {e}"))?;
-                return Ok(stream);
+                return Ok(Quiet::new(stream, quiet));
             }
             Err(e) => last = format!("TCP connect failed: {e}"),
         }
     }
     Err(last)
+}
+
+/// A TCP stream whose reads time out by the clock, not by the read: a read that has not returned
+/// `quiet` after the stream was opened, or after its last timeout, fails with `TimedOut` even if
+/// bytes keep trickling in. A timeout on each read alone never fires when each read gets a byte,
+/// and the handshake or a half-sent frame would be waited on without limit. A timeout starts the
+/// next wait, so `listen` sees one timeout per `quiet` without a frame however slowly bytes come.
+pub struct Quiet {
+    stream: TcpStream,
+    quiet: Duration,
+    deadline: Instant,
+}
+
+impl Quiet {
+    fn new(stream: TcpStream, quiet: Duration) -> Self {
+        Quiet { stream, quiet, deadline: Instant::now() + quiet }
+    }
+
+    fn timed_out(&mut self) -> std::io::Error {
+        self.deadline = Instant::now() + self.quiet;
+        ErrorKind::TimedOut.into()
+    }
+}
+
+impl Read for Quiet {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(self.timed_out());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        match self.stream.read(buf) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Err(self.timed_out())
+            }
+            other => other,
+        }
+    }
+}
+
+impl Write for Quiet {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// Listens on an open connection until it drops. The stream under `socket` must time its reads
@@ -232,7 +280,7 @@ mod tests {
 
     /// A WebSocket server on a local port that says `hello` and then does `then` with its side
     /// of the connection; the door's side of it, dialled with a tenth of a second of quiet.
-    fn slack_that(then: impl FnOnce(WebSocket<TcpStream>) + Send + 'static) -> WebSocket<TcpStream> {
+    fn slack_that(then: impl FnOnce(WebSocket<TcpStream>) + Send + 'static) -> WebSocket<Quiet> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
