@@ -29,14 +29,18 @@ const MP4_BRANDS: [&[u8; 4]; 8] = [b"isom", b"iso2", b"iso4", b"iso5", b"iso6", 
 
 /// The media type an outgoing file's `bytes` begin as, if it is one of `POSTABLE`: what `sniff`
 /// confirms, PDF by its `%PDF-` signature, or MP4 by an `ftyp` box at byte 4 with an MP4 brand.
+/// `sniff` is asked first, so bytes intake calls an image are that image going out too.
 pub fn sniff_post(bytes: &[u8]) -> Option<&'static str> {
+    if let Some(image) = sniff(bytes) {
+        return Some(image);
+    }
     if bytes.starts_with(b"%PDF-") {
         return Some("application/pdf");
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && MP4_BRANDS.iter().any(|b| &bytes[8..12] == *b) {
         return Some("video/mp4");
     }
-    sniff(bytes)
+    None
 }
 
 #[cfg(test)]
