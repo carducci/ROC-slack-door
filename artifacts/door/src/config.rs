@@ -432,9 +432,10 @@ mod tests {
         assert!(problem.contains("text/html") && problem.contains("fixme"), "{problem}");
     }
 
-    /// Spec `configuration`, "The defaults": images and PDF up to 10 MB, whatever a channel takes.
+    /// Spec `configuration`, "The defaults": images, PDF and MP4 up to 10 MB, whatever a channel
+    /// takes.
     #[test]
-    fn unset_outgoing_settings_post_images_and_pdf_up_to_ten_megabytes() {
+    fn unset_outgoing_settings_post_images_pdf_and_mp4_up_to_ten_megabytes() {
         let config = Config::resolve(&file_with(""), no_env).unwrap();
         let types = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "video/mp4"].map(String::from).to_vec();
         assert_eq!(config.post_files, Accepts { types, max_bytes: 10_485_760 });
@@ -451,6 +452,15 @@ mod tests {
         let types = ["application/pdf", "image/png"].map(String::from).to_vec();
         assert_eq!(config.post_files, Accepts { types, max_bytes: 2048 });
         assert_eq!(config.channels[1].file_max_bytes, Some(100));
+    }
+
+    /// Spec `configuration`, "A host that leaves video out".
+    #[test]
+    fn a_host_list_without_video_refuses_an_mp4() {
+        let config = Config::resolve(&file_with("SLACK_POST_FILE_TYPES=image/png,application/pdf\n"), no_env).unwrap();
+        let mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41";
+        let refused = roc_slack_door::check_post(mp4, &config.post_files);
+        assert_eq!(refused, Err(roc_slack_door::Refusal::FileTypeRefused));
     }
 
     /// Spec `configuration`, "A type the sniffer can't detect".

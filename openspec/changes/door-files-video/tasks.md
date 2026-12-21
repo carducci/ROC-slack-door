@@ -9,7 +9,7 @@ Builds on `door-files-out` (archived): the outgoing sniffer, `POSTABLE`, the thr
 
 ## 2. The defaults (`door`)
 
-- [ ] 2.1 The unset `SLACK_POST_FILE_TYPES` includes `video/mp4`, and a host list without it refuses an MP4 (unit) (The host sets what files may go out)
+- [x] 2.1 The unset `SLACK_POST_FILE_TYPES` includes `video/mp4`, and a host list without it refuses an MP4 (unit) (The host sets what files may go out)
 
 ## 3. Verify
 
