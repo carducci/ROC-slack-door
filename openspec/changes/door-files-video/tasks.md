@@ -5,7 +5,7 @@ Builds on `door-files-out` (archived): the outgoing sniffer, `POSTABLE`, the thr
 ## 1. The sniffer (`slack`)
 
 - [x] 1.1 `sniff_post` answers `video/mp4` for an `ftyp` box at byte 4 with an allowed brand (design D1), and `None` for other brands and truncated boxes; `sniff` still answers `None` for it (unit) (An outgoing file's type and size come from its bytes)
-- [ ] 1.2 `POSTABLE` gains `video/mp4`; `post::extension` names it `mp4` (unit) (A posted file's name is for display)
+- [x] 1.2 `POSTABLE` gains `video/mp4`; `post::extension` names it `mp4` (unit) (A posted file's name is for display)
 
 ## 2. The defaults (`door`)
 

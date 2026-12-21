@@ -90,7 +90,8 @@ mod tests {
 
     #[test]
     fn every_outgoing_type_it_confirms_is_postable() {
-        for bytes in [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff", b"GIF87a", b"RIFF0000WEBP", b"%PDF-1.4"] {
+        let mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0";
+        for bytes in [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff", b"GIF87a", b"RIFF0000WEBP", b"%PDF-1.4", mp4] {
             assert!(POSTABLE.contains(&sniff_post(bytes).unwrap()));
         }
     }
