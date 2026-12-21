@@ -72,6 +72,23 @@ mod tests {
     }
 
     #[test]
+    fn an_outgoing_mp4_is_known_by_its_ftyp_brand_and_intake_still_refuses_it() {
+        for brand in ["isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1"] {
+            let mp4 = [&b"\0\0\0\x20ftyp"[..], brand.as_bytes(), b"\0\0\x02\0isomiso2avc1mp41"].concat();
+            assert_eq!(sniff_post(&mp4), Some("video/mp4"), "{brand}");
+            assert_eq!(sniff(&mp4), None, "{brand}: intake narrows to the image types");
+        }
+        for brand in ["qt  ", "M4A ", "heic", "mif1", "iso3", "3gp4"] {
+            let other = [&b"\0\0\0\x18ftyp"[..], brand.as_bytes(), b"\0\0\0\0"].concat();
+            assert_eq!(sniff_post(&other), None, "{brand:?} shares the box but is not an MP4");
+        }
+        assert_eq!(sniff_post(b"\0\0\0\x18fty"), None, "a truncated box");
+        assert_eq!(sniff_post(b"\0\0\0\x18ftyp"), None, "a bare ftyp with no brand");
+        assert_eq!(sniff_post(b"\0\0\0\x18ftypiso"), None, "a truncated brand");
+        assert_eq!(sniff_post(b"\0\0\0\x18moovisom"), None, "a box that is not ftyp");
+    }
+
+    #[test]
     fn every_outgoing_type_it_confirms_is_postable() {
         for bytes in [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff", b"GIF87a", b"RIFF0000WEBP", b"%PDF-1.4"] {
             assert!(POSTABLE.contains(&sniff_post(bytes).unwrap()));
