@@ -22,11 +22,18 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     SNIFFABLE.into_iter().find(|t| *t == media)
 }
 
+/// The major brands of an ISO base media `ftyp` box that make it an MP4. QuickTime (`qt  `),
+/// audio-only `M4A ` and HEIC (`heic`, `mif1`) share the box and are not on it.
+const MP4_BRANDS: [&[u8; 4]; 8] = [b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1"];
+
 /// The media type an outgoing file's `bytes` begin as, if it is one of `POSTABLE`: what `sniff`
-/// confirms, or PDF by its `%PDF-` signature.
+/// confirms, PDF by its `%PDF-` signature, or MP4 by an `ftyp` box at byte 4 with an MP4 brand.
 pub fn sniff_post(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"%PDF-") {
         return Some("application/pdf");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && MP4_BRANDS.iter().any(|b| &bytes[8..12] == *b) {
+        return Some("video/mp4");
     }
     sniff(bytes)
 }
