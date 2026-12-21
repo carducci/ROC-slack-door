@@ -10,6 +10,8 @@ use crate::serve::{kernel, Shared};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDRmockup";
 const PDF: &[u8] = b"%PDF-1.7\n%report\n";
+/// The start of an H.264 MP4 as ffmpeg writes it: an `ftyp` box with the major brand `isom`.
+const MP4: &[u8] = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41\0\0\0\x08free";
 
 /// A door over `gonk-chat` (C1) and `fixme` (C2), with its state directory.
 fn door(name: &str) -> (Kernel, Shared<FakeSlack>, PathBuf) {
@@ -453,16 +455,94 @@ fn an_eleven_megabyte_png_under_the_default_limit_is_file_too_large() {
 }
 
 /// Spec `configuration`, "The defaults": with neither setting in `door.env` and no file types
-/// for `gonk-chat`, the door posts images and PDF to threads in both channels.
+/// for `gonk-chat`, the door posts images, PDF and MP4 to threads in both channels.
 #[test]
-fn with_no_outgoing_settings_images_and_pdf_are_posted_in_both_channels() {
+fn with_no_outgoing_settings_images_pdf_and_mp4_are_posted_in_both_channels() {
     let (kernel, threads, _) = door("defaults");
-    for (channel, bytes) in [("gonk-chat", PNG), ("gonk-chat", PDF), ("fixme", PNG), ("fixme", PDF)] {
-        post_file(&kernel, channel, "k", bytes).unwrap_or_else(|e| panic!("{channel}: {e}"));
+    for channel in ["gonk-chat", "fixme"] {
+        for bytes in [PNG, PDF, MP4] {
+            post_file(&kernel, channel, "k", bytes).unwrap_or_else(|e| panic!("{channel}: {e}"));
+        }
     }
     let threads = threads.lock().unwrap();
     let channels: Vec<&str> = threads.transport().uploads().iter().map(|u| u.channel.as_str()).collect();
-    assert_eq!(channels, ["C1", "C1", "C2", "C2"]);
+    assert_eq!(channels, ["C1", "C1", "C1", "C2", "C2", "C2"]);
+}
+
+/// Spec `files`, "An MP4 goes out".
+#[test]
+fn an_mp4_is_posted_as_a_reply_in_the_thread_and_answers_its_hash_address() {
+    let (kernel, threads, _) = door("mp4");
+    let thread = "urn:slack:channel:fixme:thread:mago-1726";
+    sink(&kernel, thread, b"Fixed; here is the before and after", &[], &holding(&[("fixme", "post")])).unwrap();
+    let answer = text(post_file(&kernel, "fixme", "mago-1726", MP4).unwrap());
+    assert_eq!(answer, address("fixme", MP4));
+    let request = Request::new(Verb::Source, Iri::parse(answer.trim_end()).unwrap());
+    let got = futures_executor::block_on(kernel.issue(request, &holding(&[("fixme", "file:read")]))).unwrap();
+    assert_eq!(got.repr_type.canonical(), "video/mp4");
+    let threads = threads.lock().unwrap();
+    let slack = threads.transport();
+    let root = slack.posts()[0].ts.clone();
+    let up = &slack.uploads()[0];
+    assert_eq!((up.channel.as_str(), up.thread.as_deref(), up.bytes.as_slice()), ("C2", Some(root.as_str()), MP4));
+}
+
+/// Spec `files`, "A video with no name".
+#[test]
+fn an_mp4_with_no_name_is_shown_by_eight_hex_digits_and_mp4() {
+    let (kernel, threads, _) = door("mp4-unnamed");
+    post_file(&kernel, "fixme", "mago-1726", MP4).unwrap();
+    let hex = ContentId::of(MP4).to_string()["b3:".len()..].to_owned();
+    assert_eq!(threads.lock().unwrap().transport().uploads()[0].title, format!("{}.mp4", &hex[..8]));
+}
+
+/// Spec `files`, "Containers that share the box are refused" and "A truncated box".
+#[test]
+fn quicktime_m4a_heic_and_a_truncated_box_are_file_type_refused_and_nothing_is_kept_or_posted() {
+    let (kernel, threads, dir) = door("look-alikes");
+    let look_alikes: [&[u8]; 4] = [
+        b"\0\0\0\x14ftypqt  \0\0\x02\0qt  ",
+        b"\0\0\0\x1cftypM4A \0\0\x02\0M4A mp42isom",
+        b"\0\0\0\x18ftypheic\0\0\0\0mif1heic",
+        b"\0\0\0\x18fty",
+    ];
+    for bytes in look_alikes {
+        let err = post_file(&kernel, "fixme", "k", bytes).unwrap_err();
+        assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("file-type-refused")), "{bytes:?}: {err:?}");
+    }
+    assert!(threads.lock().unwrap().transport().upload_calls().is_empty(), "Slack is never asked");
+    assert_eq!(objects_in(&dir), 0, "nothing is kept");
+    assert!(!dir.join("files/fixme.tsv").exists(), "nothing is indexed");
+}
+
+/// Spec `files`, "A video over the limit".
+#[test]
+fn a_twelve_megabyte_mp4_under_the_default_limit_is_file_too_large() {
+    let (kernel, threads, dir) = door("mp4-too-large");
+    let mut big = MP4.to_vec();
+    big.resize(12 * 1024 * 1024, 0);
+    let err = post_file(&kernel, "fixme", "mago-1726", &big).unwrap_err();
+    assert!(matches!(&err, Error::InvalidArgument { detail, .. } if detail.starts_with("file-too-large")), "{err:?}");
+    assert!(threads.lock().unwrap().transport().upload_calls().is_empty());
+    assert_eq!(objects_in(&dir), 0, "nothing is kept");
+}
+
+/// Spec `configuration`, "A host that leaves video out": `SLACK_POST_FILE_TYPES` is
+/// `image/png,application/pdf`.
+#[test]
+fn a_host_that_leaves_video_out_refuses_an_mp4_and_still_posts_a_png() {
+    let dir = std::env::temp_dir().join(format!("roc-door-post-no-video-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let threads = Arc::new(Mutex::new(Threads::open_channels(&dir, &channels(), FakeSlack::new()).unwrap()));
+    let types = vec!["image/png".to_owned(), "application/pdf".to_owned()];
+    let accepts = roc_slack_door::Accepts { types, max_bytes: roc_slack_door::DEFAULT_POST_MAX_BYTES };
+    let declared = vec!["gonk-chat".to_owned(), "fixme".to_owned()];
+    let kernel = crate::serve::kernel_with(Arc::clone(&threads), dir.join("spaces"), declared, crate::serve::Link::connected(), accepts);
+    let err = post_file(&kernel, "fixme", "k", MP4).unwrap_err();
+    assert!(err.to_string().contains("file-type-refused"), "{err}");
+    assert!(threads.lock().unwrap().transport().upload_calls().is_empty());
+    post_file(&kernel, "fixme", "k", PNG).unwrap();
 }
 
 #[test]

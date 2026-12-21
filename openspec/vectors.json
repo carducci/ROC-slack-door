@@ -973,7 +973,62 @@
     {
       "id": "urn:openspec:spec:configuration:requirement:the-host-sets-what-files-may-go-out:scenario:the-defaults",
       "door": true,
-      "steps": [{ "door": "with_no_outgoing_settings_images_and_pdf_are_posted_in_both_channels" }]
+      "steps": [{ "door": "with_no_outgoing_settings_images_pdf_and_mp4_are_posted_in_both_channels" }]
+    },
+    {
+      "id": "urn:openspec:spec:configuration:requirement:the-host-sets-what-files-may-go-out:scenario:a-host-that-leaves-video-out",
+      "door": true,
+      "steps": [{ "door": "a_host_that_leaves_video_out_refuses_an_mp4_and_still_posts_a_png" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:an-mp4-goes-out",
+      "door": true,
+      "steps": [{ "door": "an_mp4_is_posted_as_a_reply_in_the_thread_and_answers_its_hash_address" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:containers-that-share-the-box-are-refused",
+      "door": true,
+      "steps": [{ "door": "quicktime_m4a_heic_and_a_truncated_box_are_file_type_refused_and_nothing_is_kept_or_posted" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:a-truncated-box",
+      "door": true,
+      "steps": [{ "door": "quicktime_m4a_heic_and_a_truncated_box_are_file_type_refused_and_nothing_is_kept_or_posted" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:intake-still-refuses-a-video",
+      "steps": [
+        {
+          "accept": {
+            "channel": "fixme",
+            "types": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+            "max_bytes": 10485760
+          }
+        },
+        { "serve": { "url": "https://files.slack.com/files-pri/T1-F1/demo.mp4", "bytes": "mp4" } },
+        {
+          "feed": {
+            "message": {
+              "channel": "fixme",
+              "user": "U2",
+              "text": "here is a recording",
+              "files": [{ "size": 40, "url": "https://files.slack.com/files-pri/T1-F1/demo.mp4" }]
+            }
+          }
+        },
+        { "inbox": [{ "channel": "fixme", "text": "here is a recording", "files": ["file-type-refused"] }] },
+        { "stored": 0 }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:a-video-over-the-limit",
+      "door": true,
+      "steps": [{ "door": "a_twelve_megabyte_mp4_under_the_default_limit_is_file_too_large" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-posted-file-s-name-is-for-display:scenario:a-video-with-no-name",
+      "door": true,
+      "steps": [{ "door": "an_mp4_with_no_name_is_shown_by_eight_hex_digits_and_mp4" }]
     },
     {
       "id": "urn:openspec:spec:configuration:requirement:the-host-sets-what-files-may-go-out:scenario:a-type-the-sniffer-can-t-detect",

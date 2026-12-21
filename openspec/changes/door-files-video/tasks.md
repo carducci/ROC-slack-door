@@ -13,6 +13,6 @@ Builds on `door-files-out` (archived): the outgoing sniffer, `POSTABLE`, the thr
 
 ## 3. Verify
 
-- [ ] 3.1 Tests for every scenario in this change's specs against the fake Slack, including an MP4 posted into a thread with no name, and the 12 MB video refused
+- [x] 3.1 Tests for every scenario in this change's specs against the fake Slack, including an MP4 posted into a thread with no name, and the 12 MB video refused
 - [ ] 3.2 The README runbook's outgoing types list MP4
 - [ ] 3.3 `python3 scripts/test.py` passes, and `openspec validate door-files-video --strict`
