@@ -4,7 +4,8 @@
 //! The signatures come from `ikigai-sniff`, narrowed to the image types a channel may list:
 //! anything else it answers (text, JSON, PDF, `application/octet-stream`) has no type here and
 //! is refused. ikigai-sniff 0.6 has no WebP signature, so that one is checked here until it does.
-//! An outgoing file may also be a PDF (`sniff_post`), known by its `%PDF-` signature.
+//! An outgoing file may also be a PDF (`sniff_post`), known by its `%PDF-` signature, or an MP4,
+//! known by its `ftyp` box and brand.
 
 /// The media types `sniff` can confirm.
 pub const SNIFFABLE: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];

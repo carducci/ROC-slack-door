@@ -18,7 +18,7 @@ use crate::{
 /// The most bytes an outgoing file may have unless the host says otherwise: 10 MB.
 pub const DEFAULT_POST_MAX_BYTES: u64 = 10_485_760;
 
-/// The outgoing files unless the host says otherwise: images and PDF, up to 10 MB.
+/// The outgoing files unless the host says otherwise: images, PDF and MP4, up to 10 MB.
 pub fn default_post_accepts() -> Accepts {
     Accepts { types: POSTABLE.map(str::to_owned).to_vec(), max_bytes: DEFAULT_POST_MAX_BYTES }
 }
