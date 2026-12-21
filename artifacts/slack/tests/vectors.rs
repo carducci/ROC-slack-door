@@ -30,10 +30,11 @@ const OTHER_NAME: &str = "fixme";
 const OTHER_CHANNEL: &str = "C2";
 /// How many vectors are for scenarios that read the door's configuration or its kernel, which
 /// the door's own tests cover.
-const DOOR_ONLY: usize = 16;
-/// The bytes a vector's `serve` names: a PNG screenshot, and a Windows executable.
+const DOOR_ONLY: usize = 40;
+/// The bytes a vector's `serve` names: a PNG screenshot, a Windows executable, and an MP4.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR a screenshot";
 const EXE: &[u8] = b"MZ\x90\0\x03\0\0\0 a Windows executable";
+const MP4: &[u8] = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41 a video";
 
 fn channels() -> [(String, String); 2] {
     [
@@ -369,6 +370,7 @@ fn run_step(world: &mut World, step: &Value) -> Result<(), String> {
             let bytes = match args["bytes"].as_str().unwrap_or_default() {
                 "png" => PNG,
                 "exe" => EXE,
+                "mp4" => MP4,
                 other => return Err(format!("unknown bytes {other:?}")),
             };
             world.threads.transport_mut().serve_file(args["url"].as_str().unwrap(), bytes);

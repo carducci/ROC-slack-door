@@ -212,7 +212,7 @@ fn inputs_of(resource: &str) -> Vec<ArgSpec> {
             vec![content().summary("The message text to post.").reads_body(), pipe().reads_body()]
         }
         "urn:slack:channel:{name}:thread:{key}:file" => vec![
-            content().summary("The bytes of the file to post: an image or a PDF. Empty beside `b3`.").reads_body(),
+            content().summary("The bytes of the file to post: an image, a PDF or an MP4. Empty beside `b3`.").reads_body(),
             pipe().reads_body(),
             ArgSpec::new("b3").optional().summary(
                 "Post a file the channel already holds, by its address: 64 lowercase hex digits, with or without `b3:`.",

@@ -19,7 +19,7 @@ written against them can move to another chat system by swapping the door undern
 | Name | Verbs | What it is |
 |---|---|---|
 | `urn:slack:channel:{name}:thread:{key}` | source, sink, exists | A conversation, named by a key the caller chooses. The first write opens it as a new message in the channel; later writes reply in the thread. Reading returns the conversation as JSON, with no Slack ids in it. |
-| `urn:slack:channel:{name}:thread:{key}:file` | sink, gated by `urn:cap:slack:channel:{name}:file:post` | Posts an image or a PDF into the thread, from the bytes written or from `b3=` a file the channel holds, and answers the file's `urn:slack:channel:{name}:file:b3:{hex}`. The same bytes in the same thread post once. |
+| `urn:slack:channel:{name}:thread:{key}:file` | sink, gated by `urn:cap:slack:channel:{name}:file:post` | Posts an image, a PDF or an MP4 into the thread, from the bytes written or from `b3=` a file the channel holds, and answers the file's `urn:slack:channel:{name}:file:b3:{hex}`. The same bytes in the same thread post once. |
 | `urn:slack:channel:{name}:thread:{key}:reaction:{reaction}` | sink, delete | A reaction on the thread's opening message (`white_check_mark`, for example). |
 | `urn:slack:channel:{name}:inbox` ([ikigai-intray](https://crates.io/crates/ikigai-intray)) | Source and Delete, gated by `urn:cap:slack:channel:{name}:read`; every other verb, Sink included, is refused | Where replies and reactions from a channel's speakers land, tagged with the thread's key. A speaker's message that starts a new conversation is recorded as a thread and lands under a key the door mints (`m-` and its time, e.g. `m-1700000000-000001`), so a reply goes under it. |
 
@@ -143,14 +143,17 @@ are kept once, by content, under `objects/` in the state directory, and read at
 What the door posts is set apart from what a channel accepts from people, once for every channel:
 
 ```sh
-SLACK_POST_FILE_TYPES=image/png,image/jpeg,image/gif,image/webp,application/pdf
+SLACK_POST_FILE_TYPES=image/png,image/jpeg,image/gif,image/webp,application/pdf,video/mp4
 SLACK_POST_FILE_MAX_BYTES=10485760
 ```
 
-Those are the defaults, images and PDF up to 10 MB, and hold when the lines are left out; a
+Those are the defaults, images, PDF and MP4 up to 10 MB, and hold when the lines are left out; a
 channel that lists no file types, such as `gonk-chat` above, still takes files posted into its
-threads. A type the door can't detect (only those five), or a limit that isn't a positive number
-of bytes, stops the start and names the setting. A caller holding
+threads. An MP4 is known by its `ftyp` box and an MP4 brand (`isom`, `iso2`, `iso4`–`iso6`,
+`mp41`, `mp42`, `avc1`); QuickTime, M4A audio and HEIC images share the box and are refused. A host
+that doesn't want video posted lists the types without `video/mp4`. A type the door can't detect
+(only those six), or a limit that isn't a positive number of bytes, stops the start and names the
+setting. A caller holding
 `urn:cap:slack:channel:<name>:file:post` posts a file into a thread by writing its bytes to
 `urn:slack:channel:<name>:thread:<key>:file`, or `b3=<hex>` with no bytes for a file the channel
 already holds; `name=<shown-name>` is the filename Slack shows, and only that, with the sniffed

@@ -18,7 +18,7 @@ use crate::{
 /// The most bytes an outgoing file may have unless the host says otherwise: 10 MB.
 pub const DEFAULT_POST_MAX_BYTES: u64 = 10_485_760;
 
-/// The outgoing files unless the host says otherwise: images and PDF, up to 10 MB.
+/// The outgoing files unless the host says otherwise: images, PDF and MP4, up to 10 MB.
 pub fn default_post_accepts() -> Accepts {
     Accepts { types: POSTABLE.map(str::to_owned).to_vec(), max_bytes: DEFAULT_POST_MAX_BYTES }
 }
@@ -31,6 +31,7 @@ fn extension(content_type: &str) -> &'static str {
         "image/gif" => "gif",
         "image/webp" => "webp",
         "application/pdf" => "pdf",
+        "video/mp4" => "mp4",
         _ => "bin",
     }
 }
@@ -273,6 +274,16 @@ mod tests {
         assert_eq!(shown_name("Photo.JPEG", "image/jpeg"), "Photo.JPEG");
         assert_eq!(shown_name("invoice.html", "application/pdf"), "invoice.html.pdf");
         assert_eq!(shown_name("mockup", "image/webp"), "mockup.webp");
+        assert_eq!(shown_name("demo.MP4", "video/mp4"), "demo.MP4");
+        assert_eq!(shown_name("demo.mov", "video/mp4"), "demo.mov.mp4");
+    }
+
+    #[test]
+    fn a_video_with_no_name_is_named_from_its_hash_as_mp4() {
+        let id = ContentId::of(b"\0\0\0\x20ftypisom");
+        let hex = id.to_string();
+        assert_eq!(default_name(&id, "video/mp4"), format!("{}.mp4", &hex[3..11]));
+        assert_eq!(check_post(b"\0\0\0\x20ftypisom\0\0\x02\0", &defaults()), Ok("video/mp4"));
     }
 
     #[test]

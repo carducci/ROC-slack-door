@@ -395,7 +395,7 @@ pub fn descriptions() -> Vec<Meta> {
         Meta {
             resource: "urn:slack:channel:{name}:thread:{key}:file",
             description: "The files of the thread `key` in the declared channel `name`. Writing \
-                an image or a PDF, as bytes or as `b3=` the hash of a file the channel holds, \
+                an image, a PDF or an MP4, as bytes or as `b3=` the hash of a file the channel holds, \
                 keeps it by its content, posts it in the thread (opening the thread when the key \
                 has none) and answers its address, `urn:slack:channel:{name}:file:b3:{hex}`. \
                 The same bytes in the same thread post once. `name=` is the filename Slack \

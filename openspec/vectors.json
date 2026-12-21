@@ -891,6 +891,151 @@
       ]
     },
     {
+      "id": "urn:openspec:spec:files:requirement:writing-bytes-to-a-thread-s-files-posts-them:scenario:a-mockup-into-a-thread",
+      "door": true,
+      "steps": [{ "door": "a_mockup_is_posted_as_a_reply_in_the_thread_and_answers_its_hash_address" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:writing-bytes-to-a-thread-s-files-posts-them:scenario:a-file-opens-a-thread",
+      "door": true,
+      "steps": [{ "door": "a_file_to_a_key_with_no_thread_opens_it_and_a_later_text_replies_under_it" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:writing-bytes-to-a-thread-s-files-posts-them:scenario:the-posted-file-reads-back",
+      "door": true,
+      "steps": [{ "door": "the_posted_file_reads_back_with_the_type_sniffed_from_it" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-kept-file-is-posted-by-its-hash:scenario:posting-david-s-screenshot-into-another-thread",
+      "door": true,
+      "steps": [{ "door": "a_screenshot_the_channel_holds_is_posted_by_its_hash" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-kept-file-is-posted-by-its-hash:scenario:a-hash-the-channel-doesn-t-hold",
+      "door": true,
+      "steps": [{ "door": "a_hash_the_channel_does_not_hold_is_no_file_and_nothing_is_posted" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:the-same-bytes-in-the-same-thread-post-once:scenario:a-retried-post",
+      "door": true,
+      "steps": [{ "door": "a_retried_post_across_a_restart_is_one_upload_and_answers_the_same_address_twice" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:the-same-bytes-in-the-same-thread-post-once:scenario:another-thread",
+      "door": true,
+      "steps": [{ "door": "the_same_png_in_a_second_thread_is_posted_there_too" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-posted-file-s-name-is-for-display:scenario:a-named-mockup",
+      "door": true,
+      "steps": [{ "door": "a_named_mockup_is_shown_by_its_name_and_answers_its_hash_address" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-posted-file-s-name-is-for-display:scenario:no-name",
+      "door": true,
+      "steps": [{ "door": "a_pdf_with_no_name_is_shown_by_eight_hex_digits_and_pdf" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-posted-file-s-name-is-for-display:scenario:a-name-whose-extension-isn-t-the-type",
+      "door": true,
+      "steps": [{ "door": "a_name_never_decides_the_type" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-posted-file-s-name-is-for-display:scenario:a-name-that-reorders-itself",
+      "door": true,
+      "steps": [{ "door": "a_name_with_a_path_separator_or_a_control_character_is_bad_name_and_nothing_is_kept" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:a-renamed-executable",
+      "door": true,
+      "steps": [{ "door": "an_elf_named_report_pdf_is_refused_as_file_type_refused_and_nothing_is_kept_or_posted" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:too-large",
+      "door": true,
+      "steps": [{ "door": "an_eleven_megabyte_png_under_the_default_limit_is_file_too_large" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:posting-a-file-has-its-own-capability:scenario:a-text-poster-can-t-post-files",
+      "door": true,
+      "steps": [{ "door": "a_text_poster_cannot_post_files" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:posting-a-file-has-its-own-capability:scenario:a-file-poster-can-t-post-text",
+      "door": true,
+      "steps": [{ "door": "a_file_poster_cannot_post_text" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:posting-a-file-has-its-own-capability:scenario:another-channel",
+      "door": true,
+      "steps": [{ "door": "a_file_poster_in_one_channel_cannot_post_files_in_another" }]
+    },
+    {
+      "id": "urn:openspec:spec:configuration:requirement:the-host-sets-what-files-may-go-out:scenario:the-defaults",
+      "door": true,
+      "steps": [{ "door": "with_no_outgoing_settings_images_pdf_and_mp4_are_posted_in_both_channels" }]
+    },
+    {
+      "id": "urn:openspec:spec:configuration:requirement:the-host-sets-what-files-may-go-out:scenario:a-host-that-leaves-video-out",
+      "door": true,
+      "steps": [{ "door": "a_host_that_leaves_video_out_refuses_an_mp4_and_still_posts_a_png" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:an-mp4-goes-out",
+      "door": true,
+      "steps": [{ "door": "an_mp4_is_posted_as_a_reply_in_the_thread_and_answers_its_hash_address" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:containers-that-share-the-box-are-refused",
+      "door": true,
+      "steps": [{ "door": "quicktime_m4a_heic_and_a_truncated_box_are_file_type_refused_and_nothing_is_kept_or_posted" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:a-truncated-box",
+      "door": true,
+      "steps": [{ "door": "quicktime_m4a_heic_and_a_truncated_box_are_file_type_refused_and_nothing_is_kept_or_posted" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:intake-still-refuses-a-video",
+      "steps": [
+        {
+          "accept": {
+            "channel": "fixme",
+            "types": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+            "max_bytes": 10485760
+          }
+        },
+        { "serve": { "url": "https://files.slack.com/files-pri/T1-F1/demo.mp4", "bytes": "mp4" } },
+        {
+          "feed": {
+            "message": {
+              "channel": "fixme",
+              "user": "U2",
+              "text": "here is a recording",
+              "files": [{ "size": 40, "url": "https://files.slack.com/files-pri/T1-F1/demo.mp4" }]
+            }
+          }
+        },
+        { "inbox": [{ "channel": "fixme", "text": "here is a recording", "files": ["file-type-refused"] }] },
+        { "stored": 0 }
+      ]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:an-outgoing-file-s-type-and-size-come-from-its-bytes:scenario:a-video-over-the-limit",
+      "door": true,
+      "steps": [{ "door": "a_twelve_megabyte_mp4_under_the_default_limit_is_file_too_large" }]
+    },
+    {
+      "id": "urn:openspec:spec:files:requirement:a-posted-file-s-name-is-for-display:scenario:a-video-with-no-name",
+      "door": true,
+      "steps": [{ "door": "an_mp4_with_no_name_is_shown_by_eight_hex_digits_and_mp4" }]
+    },
+    {
+      "id": "urn:openspec:spec:configuration:requirement:the-host-sets-what-files-may-go-out:scenario:a-type-the-sniffer-can-t-detect",
+      "door": true,
+      "steps": [{ "door": "an_outgoing_type_that_cannot_be_detected_stops_the_start_naming_the_setting_and_type" }]
+    },
+    {
       "id": "urn:openspec:spec:inbox:requirement:what-was-said-while-the-door-was-away-lands-when-it-comes-back:scenario:david-posts-while-the-door-is-away",
       "steps": [
         {
