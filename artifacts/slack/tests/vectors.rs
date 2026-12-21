@@ -30,7 +30,7 @@ const OTHER_NAME: &str = "fixme";
 const OTHER_CHANNEL: &str = "C2";
 /// How many vectors are for scenarios that read the door's configuration or its kernel, which
 /// the door's own tests cover.
-const DOOR_ONLY: usize = 16;
+const DOOR_ONLY: usize = 34;
 /// The bytes a vector's `serve` names: a PNG screenshot, and a Windows executable.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR a screenshot";
 const EXE: &[u8] = b"MZ\x90\0\x03\0\0\0 a Windows executable";
