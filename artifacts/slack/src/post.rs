@@ -31,6 +31,7 @@ fn extension(content_type: &str) -> &'static str {
         "image/gif" => "gif",
         "image/webp" => "webp",
         "application/pdf" => "pdf",
+        "video/mp4" => "mp4",
         _ => "bin",
     }
 }

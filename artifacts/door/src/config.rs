@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn unset_outgoing_settings_post_images_and_pdf_up_to_ten_megabytes() {
         let config = Config::resolve(&file_with(""), no_env).unwrap();
-        let types = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"].map(String::from).to_vec();
+        let types = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "video/mp4"].map(String::from).to_vec();
         assert_eq!(config.post_files, Accepts { types, max_bytes: 10_485_760 });
         assert!(config.channels.iter().all(|c| c.file_types.is_empty()));
     }
