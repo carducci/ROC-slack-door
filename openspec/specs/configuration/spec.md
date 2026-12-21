@@ -117,3 +117,21 @@ at start, naming the channel. The door SHALL refuse to start when a listed type 
 
 - **WHEN** the host lists `image/png`, `image/jpeg`, `image/gif` and `image/webp` with a 10 MB limit for `fixme`
 - **THEN** `fixme` accepts those four types up to 10 MB, and `gonk-chat` accepts none
+
+### Requirement: The host sets what files may go out
+
+The host MAY set the media types the door posts (`SLACK_POST_FILE_TYPES`) and a size limit in bytes
+(`SLACK_POST_FILE_MAX_BYTES`), for every channel. Unset, they SHALL be `image/png`, `image/jpeg`,
+`image/gif`, `image/webp` and `application/pdf`, up to 10,485,760 bytes. They SHALL be independent
+of what a channel accepts from people. A listed type the sniffer can't detect, or a limit that
+isn't a positive number of bytes, MUST stop the start, naming the setting.
+
+#### Scenario: The defaults
+
+- **WHEN** neither setting is in `door.env`, and `gonk-chat` lists no file types
+- **THEN** the door posts images and PDF up to 10 MB to threads in `gonk-chat` and `fixme`
+
+#### Scenario: A type the sniffer can't detect
+
+- **WHEN** `SLACK_POST_FILE_TYPES` lists `application/zip`
+- **THEN** the door refuses to start, naming `SLACK_POST_FILE_TYPES` and `application/zip`
