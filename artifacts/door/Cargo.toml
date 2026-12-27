@@ -15,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 roc-slack-door = { path = "../slack" }
 async-trait = "0.1"
-base64 = "0.22"
 futures-executor = "0.3"
 ikigai-core = "=0.4.2"
 ikigai-intray = "=0.7.1"

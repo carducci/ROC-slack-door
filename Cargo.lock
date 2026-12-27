@@ -1344,7 +1344,6 @@ name = "roc-slack-door-server"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64",
  "futures-executor",
  "ikigai-core",
  "ikigai-intray",

@@ -38,28 +38,28 @@ fn a_file_is_read_as_its_bytes_with_the_indexed_type_and_cacheable() {
     assert_eq!(got.expiry, Expiry::Never);
 }
 
-fn source_encoded(kernel: &Kernel, id: &str, encoding: &str) -> Result<Representation> {
+#[test]
+fn a_file_asked_for_as_text_x_base64_is_planned_through_the_transreptor() {
+    let (kernel, id) = door_with_file("as");
     let capability = Capability::scoped([scope("fixme", "file:read")]);
     let request = Request::new(Verb::Source, Iri::parse(&format!("urn:slack:channel:fixme:file:{id}")).unwrap())
-        .with_arg("encoding", ArgRef::Inline(encoding.as_bytes().to_vec()));
-    futures_executor::block_on(kernel.issue(request, &capability))
+        .with_arg("as", ArgRef::Inline(b"text/x-base64".to_vec()));
+    let got = futures_executor::block_on(kernel.issue(request, &capability)).unwrap();
+    assert_eq!(got.repr_type.canonical(), "text/x-base64");
+    assert_eq!(got.bytes, b"iVBORw0KGgpieXRlcw==");
 }
 
 #[test]
-fn a_file_read_with_encoding_base64_answers_the_bytes_as_padded_base64_text() {
-    use base64::Engine;
-    let (kernel, id) = door_with_file("b64");
-    let got = source_encoded(&kernel, &id, "base64").unwrap();
-    assert_eq!(got.repr_type.canonical(), "text/plain");
-    assert_eq!(got.expiry, Expiry::Never);
-    assert_eq!(base64::engine::general_purpose::STANDARD.decode(&got.bytes).unwrap(), PNG);
-}
-
-#[test]
-fn a_file_read_with_another_encoding_is_refused() {
-    let (kernel, id) = door_with_file("enc");
-    let err = source_encoded(&kernel, &id, "rot13");
-    assert!(matches!(&err, Err(Error::InvalidArgument { .. })), "{err:?}");
+fn the_base64_transreptor_is_lossless_from_the_binary_types_to_text_x_base64() {
+    let (kernel, _) = door_with_file("meta");
+    let ask = Request::new(Verb::Meta, Iri::parse("urn:slack:transrept:base64").unwrap())
+        .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+    let meta = futures_executor::block_on(kernel.issue(ask, &Capability::root())).unwrap();
+    let meta = String::from_utf8(meta.bytes).unwrap();
+    for from in ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "video/mp4", "application/octet-stream"] {
+        assert!(meta.contains(from), "{from}: {meta}");
+    }
+    assert!(meta.contains("text/x-base64") && !meta.contains("\"lossy\":true"), "{meta}");
 }
 
 #[test]
