@@ -34,6 +34,7 @@ pub fn attach(entries: &mut [Entry], channel: &str, kept: &[FileEntry]) {
         entry.files = entry
             .slack_files
             .iter()
+            .filter(|id| !id.is_empty())
             .filter_map(|id| kept.iter().find(|k| &k.name == id))
             .map(|k| EntryFile {
                 file: format!("urn:slack:channel:{channel}:file:{}", k.id),

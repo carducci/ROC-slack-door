@@ -93,7 +93,9 @@ fn keep(
         if files.get(channel, &id)?.is_none() {
             return Ok(false);
         }
-        files.alias(channel, &id, &slack_id)?;
+        if !slack_id.is_empty() {
+            files.alias(channel, &id, &slack_id)?;
+        }
         Ok(true)
     };
     let already = named(files).inspect_err(|_| {
@@ -104,7 +106,9 @@ fn keep(
     if already {
         return Ok(format!("urn:slack:channel:{channel}:file:{id}"));
     }
-    let entry = FileEntry { id: id.clone(), content_type: content_type.to_owned(), name: slack_id };
+    // A file Slack sent with no usable id is named by its own address, never by the empty name.
+    let name = if slack_id.is_empty() { id.to_string().chars().filter(char::is_ascii_alphanumeric).collect() } else { slack_id };
+    let entry = FileEntry { id: id.clone(), content_type: content_type.to_owned(), name };
     // Bytes this take stored but no index names are removed again, so none outlive the
     // retention chore, which finds an object only through a name. Bytes stored before stay.
     files.add(channel, entry).inspect_err(|_| {
