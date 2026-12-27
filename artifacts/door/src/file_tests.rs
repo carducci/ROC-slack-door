@@ -47,6 +47,18 @@ fn a_file_asked_for_as_text_x_base64_is_planned_through_the_transreptor() {
     let got = futures_executor::block_on(kernel.issue(request, &capability)).unwrap();
     assert_eq!(got.repr_type.canonical(), "text/x-base64");
     assert_eq!(got.bytes, b"iVBORw0KGgpieXRlcw==");
+    assert_eq!(got.expiry, Expiry::Never);
+}
+
+#[test]
+fn a_file_asked_for_as_a_type_no_transreptor_reaches_is_refused() {
+    let (kernel, id) = door_with_file("nope");
+    let capability = Capability::scoped([scope("fixme", "file:read")]);
+    let request = Request::new(Verb::Source, Iri::parse(&format!("urn:slack:channel:fixme:file:{id}")).unwrap())
+        .with_arg("as", ArgRef::Inline(b"text/x-nope".to_vec()));
+    let got = futures_executor::block_on(kernel.issue(request, &capability));
+    let why = format!("{:?}", got.expect_err("an unreachable type is refused, not answered as image/png"));
+    assert!(why.contains("text/x-nope"), "{why}");
 }
 
 #[test]
