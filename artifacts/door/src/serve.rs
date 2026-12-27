@@ -20,7 +20,7 @@ use roc_slack_door::{
     FILE_POST, FILE_READ, READ,
 };
 
-use roc_slack_door::{utc, Delivery};
+use roc_slack_door::{utc, Delivery, POSTABLE};
 
 /// The base64 transreptor. Included, not declared in `main.rs`, so the integration tests that
 /// `#[path]` this file compile it too.
@@ -547,7 +547,12 @@ impl<T: SlackTransport + Send + 'static> Endpoint for FileEndpoint<T> {
     }
 
     fn describe(&self) -> Description {
-        described("slack-channel-file", "urn:slack:channel:{name}:file:b3:{hex}")
+        // The types it can answer, so the kernel can plan `as=` through a transreptor.
+        POSTABLE
+            .iter()
+            .copied()
+            .chain(["application/octet-stream"])
+            .fold(described("slack-channel-file", "urn:slack:channel:{name}:file:b3:{hex}"), |d, t| d.output(t))
     }
 }
 
