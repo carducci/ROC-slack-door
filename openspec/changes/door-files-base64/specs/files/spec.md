@@ -5,6 +5,9 @@
 The door SHALL serve `urn:slack:transrept:base64`, a lossless transreptor from every type the
 file source answers to `text/x-base64`: the standard-alphabet base64 of the input bytes, padded,
 with no line breaks. It touches no Slack and needs no scope of its own.
+The file source's description lists the types it can answer (`POSTABLE` and
+`application/octet-stream`), so the kernel can find that edge; its behavior is unchanged and it
+takes no `encoding` argument.
 
 #### Scenario: Reading the screenshot as base64
 
