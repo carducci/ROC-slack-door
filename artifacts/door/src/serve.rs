@@ -221,6 +221,9 @@ fn inputs_of(resource: &str) -> Vec<ArgSpec> {
                 .optional()
                 .summary("The file's name as Slack shows it; no slash, backslash or control character."),
         ],
+        "urn:slack:channel:{name}:file:b3:{hex}" => vec![ArgSpec::new("encoding")
+            .optional()
+            .summary("`base64` answers the bytes as standard padded base64 text, for `| sink ... encoding=base64`.")],
         _ => Vec::new(),
     }
 }
@@ -529,7 +532,18 @@ impl<T: SlackTransport + Send + 'static> Endpoint for FileEndpoint<T> {
                 Err(why) => Err(Error::Endpoint(format!("the file store: {why}"))),
             };
         }
+        // `encoding=base64` is for a pipe into a sink, which takes bytes only as UTF-8 or base64.
+        let base64 = match inv.request.args.get("encoding") {
+            None => false,
+            Some(_) if inv.inline_str("encoding")? == "base64" => true,
+            Some(_) => return Err(Error::InvalidArgument { name: "encoding".to_owned(), detail: "`encoding` is `base64`".to_owned() }),
+        };
         match read_file(&self.files, &self.objects, name, &id) {
+            Ok((_, bytes)) if base64 => {
+                use base64::Engine;
+                let text = base64::engine::general_purpose::STANDARD.encode(bytes).into_bytes();
+                Ok(Representation::new(ReprType::new("text/plain"), text).cacheable())
+            }
             Ok((media_type, bytes)) => Ok(Representation::new(ReprType::new(media_type), bytes).cacheable()),
             Err(FileError::Refused(refusal)) => Err(to_error(ThreadError::Refused(refusal))),
             Err(FileError::State(why)) => Err(Error::Endpoint(format!("the file store: {why}"))),
