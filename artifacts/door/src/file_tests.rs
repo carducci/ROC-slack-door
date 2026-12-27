@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ikigai_core::{Capability, Error, Expiry, Iri, Kernel, Representation, Request, Result, Verb};
+use ikigai_core::{ArgRef, Capability, Error, Expiry, Iri, Kernel, Representation, Request, Result, Verb};
 use roc_slack_door::{descriptions, scope, FakeSlack, FileEntry, Files, Objects, Threads};
 
 use crate::serve::kernel;
@@ -36,6 +36,30 @@ fn a_file_is_read_as_its_bytes_with_the_indexed_type_and_cacheable() {
     assert_eq!(got.bytes, PNG);
     assert_eq!(got.repr_type.canonical(), "image/png");
     assert_eq!(got.expiry, Expiry::Never);
+}
+
+fn source_encoded(kernel: &Kernel, id: &str, encoding: &str) -> Result<Representation> {
+    let capability = Capability::scoped([scope("fixme", "file:read")]);
+    let request = Request::new(Verb::Source, Iri::parse(&format!("urn:slack:channel:fixme:file:{id}")).unwrap())
+        .with_arg("encoding", ArgRef::Inline(encoding.as_bytes().to_vec()));
+    futures_executor::block_on(kernel.issue(request, &capability))
+}
+
+#[test]
+fn a_file_read_with_encoding_base64_answers_the_bytes_as_padded_base64_text() {
+    use base64::Engine;
+    let (kernel, id) = door_with_file("b64");
+    let got = source_encoded(&kernel, &id, "base64").unwrap();
+    assert_eq!(got.repr_type.canonical(), "text/plain");
+    assert_eq!(got.expiry, Expiry::Never);
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(&got.bytes).unwrap(), PNG);
+}
+
+#[test]
+fn a_file_read_with_another_encoding_is_refused() {
+    let (kernel, id) = door_with_file("enc");
+    let err = source_encoded(&kernel, &id, "rot13");
+    assert!(matches!(&err, Err(Error::InvalidArgument { .. })), "{err:?}");
 }
 
 #[test]
