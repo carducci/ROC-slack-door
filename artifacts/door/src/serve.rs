@@ -252,7 +252,11 @@ impl<T: SlackTransport + Send + 'static> Endpoint for ChannelThreadEndpoint<T> {
         match inv.request.verb {
             Verb::Source => {
                 let mut entries = threads.read_in(inv.capability,channel, key).map_err(to_error)?;
-                let kept = self.files.list(channel).map_err(|e| Error::Endpoint(e.to_string()))?;
+                // A damaged index costs the listing of files, never the conversation.
+                let kept = self.files.list(channel).unwrap_or_else(|e| {
+                    eprintln!("roc-slack-door: the file index of {channel} is unreadable: {e}");
+                    Vec::new()
+                });
                 attach(&mut entries, channel, &kept);
                 Ok(Representation::new(
                     ReprType::new("application/json"),

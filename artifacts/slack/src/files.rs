@@ -100,6 +100,23 @@ impl Files {
         self.save(channel, &entries)
     }
 
+    /// Another name for bytes `channel` already names, such as a second Slack id for them. The
+    /// first name's type stays; a name already held changes nothing. Bytes not named are refused.
+    pub fn alias(&self, channel: &str, id: &ContentId, name: &str) -> io::Result<()> {
+        if !plain(name) {
+            return Err(bad("a name may not hold a tab or a line break"));
+        }
+        let mut entries = self.load(channel)?;
+        let Some(first) = entries.iter().find(|e| &e.id == id).cloned() else {
+            return Err(bad("the channel does not name these bytes"));
+        };
+        if entries.iter().any(|e| &e.id == id && e.name == name) {
+            return Ok(());
+        }
+        entries.push(FileEntry { name: name.to_owned(), ..first });
+        self.save(channel, &entries)
+    }
+
     /// What `channel` calls these bytes, if it names them.
     pub fn get(&self, channel: &str, id: &ContentId) -> io::Result<Option<FileEntry>> {
         Ok(self.load(channel)?.into_iter().find(|e| &e.id == id))

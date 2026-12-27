@@ -86,7 +86,24 @@ fn keep(
     let id = objects.put(bytes)?;
     // The index names the file by Slack's id for it, with anything but letters and digits
     // dropped, so nothing Slack sent can break an index line.
-    let slack_id = file.id.chars().filter(char::is_ascii_alphanumeric).collect();
+    let slack_id: String = file.id.chars().filter(char::is_ascii_alphanumeric).collect();
+    // Bytes a channel names already keep their name and gain this Slack id as another, so each
+    // message that carried them can list them.
+    let named = |files: &Files| -> io::Result<bool> {
+        if files.get(channel, &id)?.is_none() {
+            return Ok(false);
+        }
+        files.alias(channel, &id, &slack_id)?;
+        Ok(true)
+    };
+    let already = named(files).inspect_err(|_| {
+        if !stored_before {
+            let _ = objects.remove(&id);
+        }
+    })?;
+    if already {
+        return Ok(format!("urn:slack:channel:{channel}:file:{id}"));
+    }
     let entry = FileEntry { id: id.clone(), content_type: content_type.to_owned(), name: slack_id };
     // Bytes this take stored but no index names are removed again, so none outlive the
     // retention chore, which finds an object only through a name. Bytes stored before stay.

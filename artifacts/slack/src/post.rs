@@ -142,6 +142,10 @@ impl Outbox {
                 ),
             }
         }
+        let slack_id: String = file.chars().filter(char::is_ascii_alphanumeric).collect();
+        if let Err(e) = self.files.alias(channel, &id, &slack_id) {
+            eprintln!("roc-slack-door: the file {id} in {channel} was not named by Slack's id: {e}");
+        }
         if let Err(e) = self.posted.record(channel, key, &id, &file, now) {
             eprintln!("roc-slack-door: the post of {id} in {key} in {channel} was not recorded: {e}");
         }
