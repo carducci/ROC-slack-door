@@ -3,7 +3,7 @@
 // item 501). A caller asks the file source for it with `as=text/x-base64`; the kernel plans it.
 
 use async_trait::async_trait;
-use ikigai_core::{ArgRef, Description, Endpoint, Error, Invocation, ReprType, Representation, Result};
+use ikigai_core::{ArgRef, Description, Endpoint, Error, Invocation, ReprType, Representation, Result, Verb};
 use roc_slack_door::POSTABLE;
 
 /// The resource's name in the door's space.
@@ -35,6 +35,9 @@ pub struct Base64Endpoint;
 #[async_trait]
 impl Endpoint for Base64Endpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        if inv.request.verb != Verb::Source {
+            return Err(Error::Endpoint(format!("{NAME} takes source only, not {:?}", inv.request.verb)));
+        }
         let bytes = match inv.request.args.get("content") {
             Some(ArgRef::Inline(bytes)) => bytes,
             _ => return Err(Error::InvalidArgument { name: "content".to_owned(), detail: "the bytes to encode".to_owned() }),

@@ -542,7 +542,7 @@ impl<T: SlackTransport + Send + 'static> Endpoint for FileEndpoint<T> {
                     Some(ArgRef::Inline(raw)) => String::from_utf8_lossy(raw).trim().to_owned(),
                     _ => return Ok(stored),
                 };
-                if asked.is_empty() || ReprType::new(asked.as_str()) == stored.repr_type {
+                if asked.is_empty() || ReprType::new(asked.to_ascii_lowercase()).canonical() == stored.repr_type.canonical().to_ascii_lowercase() {
                     return Ok(stored);
                 }
                 // The kernel plans `as=` only for Meta, so a Source drives the transreptor itself.
