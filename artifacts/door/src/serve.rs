@@ -15,7 +15,7 @@ use ikigai_core::{
     Kernel, Representation, Request, Result, ReprType, Space, UriTemplate, Verb,
 };
 use roc_slack_door::{
-    check_channel, check_file, default_post_accepts, descriptions, read_file, require, to_json, Accepts,
+    attach, check_channel, check_file, default_post_accepts, descriptions, read_file, require, to_json, Accepts,
     FileError, Files, Objects, Outbox, Posted, Refusal, SlackTransport, Source, ThreadError, Threads, FILE_DELETE,
     FILE_POST, FILE_READ, READ,
 };
@@ -234,6 +234,7 @@ fn inputs_of(resource: &str) -> Vec<ArgSpec> {
 /// `urn:slack:channel:{name}:thread:{key}`: sourcing reads the conversation, sinking posts to it.
 pub struct ChannelThreadEndpoint<T: SlackTransport> {
     threads: Shared<T>,
+    files: Files,
     declared: Vec<String>,
     /// The declared channel this binding is bound under by its literal name.
     channel: String,
@@ -250,7 +251,13 @@ impl<T: SlackTransport + Send + 'static> Endpoint for ChannelThreadEndpoint<T> {
             .map_err(|_| Error::Endpoint("the thread map is poisoned".to_owned()))?;
         match inv.request.verb {
             Verb::Source => {
-                let entries = threads.read_in(inv.capability,channel, key).map_err(to_error)?;
+                let mut entries = threads.read_in(inv.capability,channel, key).map_err(to_error)?;
+                // A damaged index costs the listing of files, never the conversation.
+                let kept = self.files.list(channel).unwrap_or_else(|e| {
+                    eprintln!("roc-slack-door: the file index of {channel} is unreadable: {e}");
+                    Vec::new()
+                });
+                attach(&mut entries, channel, &kept);
                 Ok(Representation::new(
                     ReprType::new("application/json"),
                     to_json(&entries).into_bytes(),
@@ -633,6 +640,7 @@ pub fn slack_space<T: SlackTransport + Send + 'static>(
                     .expect("a declared channel"),
                 ChannelThreadEndpoint {
                     threads: Arc::clone(&threads),
+                    files: Files::open(state).expect("the file index opens under the state directory"),
                     declared: declared.clone(),
                     channel: channel.clone(),
                 },

@@ -62,7 +62,10 @@ than 40000 characters as `message-too-long`, without calling Slack.
 Sourcing a thread SHALL return its messages, the opening message first and the replies in the
 order Slack holds them, as `application/json`: for each message its author (the Slack user id,
 and whether it was the door's own bot), its time in UTC and its text. Slack ids of the channel
-and messages MUST NOT appear.
+and messages MUST NOT appear. A message that carries files the channel kept SHALL also list them
+as `files`, each with its address (`urn:slack:channel:{name}:file:b3:{hex}`), its media type as
+`type` and its `name`, so a file already taken from the inbox can be read again. A file the
+channel did not keep is not listed, and a message with none has no `files`.
 
 #### Scenario: Reading a conversation
 

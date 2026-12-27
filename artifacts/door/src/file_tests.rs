@@ -152,3 +152,42 @@ fn the_file_resource_is_described() {
         ]
     );
 }
+
+#[test]
+fn a_thread_read_lists_the_kept_files_of_each_message() {
+    use roc_slack_door::{Event, SlackFile};
+    let dir = std::env::temp_dir().join(format!("roc-door-files-thread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let channels = [("fixme".to_owned(), "C2".to_owned())];
+    let threads = Arc::new(Mutex::new(Threads::open_channels(&dir, &channels, FakeSlack::new()).unwrap()));
+    let id = Objects::open(&dir).unwrap().put(PNG).unwrap();
+    let entry = FileEntry { id: id.clone(), content_type: "image/png".to_owned(), name: "F07DAVID".to_owned() };
+    Files::open(&dir).unwrap().add("fixme", entry).unwrap();
+    {
+        let mut held = threads.lock().unwrap();
+        held.write_in(&Capability::root(), "fixme", "k", "Opening").unwrap();
+        let root = held.transport().posts()[0].ts.clone();
+        let file = |id: &str| SlackFile { id: id.to_owned(), size: 4, url_private: String::new() };
+        for (n, files) in [vec![file("F07DAVID"), file("F0NOTKEPT")], Vec::new()].into_iter().enumerate() {
+            held.transport_mut().feed(Event::Message {
+                id: format!("Ev{n}"),
+                channel: "C2".to_owned(),
+                user: "U1".to_owned(),
+                ts: format!("170000010{n}.000001"),
+                thread: Some(root.clone()),
+                text: "a shot".to_owned(),
+                files,
+            });
+        }
+    }
+    let kernel = kernel(threads, dir.join("spaces"), vec!["fixme".to_owned()]);
+    let got = source(&kernel, "urn:slack:channel:fixme:thread:k", &[("fixme", "read")]).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&got.bytes).unwrap();
+    let want = format!("urn:slack:channel:fixme:file:{id}");
+    assert_eq!(json[1]["files"][0]["file"], want.as_str(), "{json}");
+    assert_eq!(json[1]["files"][0]["type"], "image/png");
+    assert_eq!(json[1]["files"][0]["name"], "F07DAVID");
+    assert_eq!(json[1]["files"].as_array().unwrap().len(), 1, "a file the channel did not keep is not listed");
+    assert!(json[0].get("files").is_none() && json[2].get("files").is_none(), "{json}");
+}

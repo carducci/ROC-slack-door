@@ -1,7 +1,7 @@
 //! A conversation as a caller reads it: who said what, and when, in UTC. Slack's ids for the
 //! channel and for messages stay behind; the Slack user id of an author is kept.
 
-use crate::Message;
+use crate::{FileEntry, Message};
 
 /// One message of a conversation, as a caller reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +11,38 @@ pub struct Entry {
     /// The time in UTC, as `2023-11-14T22:13:20Z`.
     pub time: String,
     pub text: String,
+    /// Slack's ids of the files the message carries, as the index names them (letters and digits
+    /// only). Never rendered: `attach` turns them into `files`.
+    pub slack_files: Vec<String>,
+    /// The files the message carries that the channel kept, so each can be read again.
+    pub files: Vec<EntryFile>,
+}
+
+/// A kept file of a message: its address, its media type and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFile {
+    /// `urn:slack:channel:{channel}:file:b3:{hex}`.
+    pub file: String,
+    pub content_type: String,
+    pub name: String,
+}
+
+/// Names, in each entry, the files of its message that `kept` (the channel's index) holds. A file
+/// the channel did not keep (refused, or not downloaded) is not listed.
+pub fn attach(entries: &mut [Entry], channel: &str, kept: &[FileEntry]) {
+    for entry in entries {
+        entry.files = entry
+            .slack_files
+            .iter()
+            .filter(|id| !id.is_empty())
+            .filter_map(|id| kept.iter().find(|k| &k.name == id))
+            .map(|k| EntryFile {
+                file: format!("urn:slack:channel:{channel}:file:{}", k.id),
+                content_type: k.content_type.clone(),
+                name: k.name.clone(),
+            })
+            .collect();
+    }
 }
 
 impl From<&Message> for Entry {
@@ -20,6 +52,12 @@ impl From<&Message> for Entry {
             bot: message.bot,
             time: utc(&message.ts),
             text: message.text.clone(),
+            slack_files: message
+                .files
+                .iter()
+                .map(|f| f.id.chars().filter(char::is_ascii_alphanumeric).collect())
+                .collect(),
+            files: Vec::new(),
         }
     }
 }
@@ -29,8 +67,26 @@ pub fn to_json(entries: &[Entry]) -> String {
     let items: Vec<String> = entries
         .iter()
         .map(|entry| {
+            // `files` appears only on a message that carries a kept file.
+            let files = if entry.files.is_empty() {
+                String::new()
+            } else {
+                let each: Vec<String> = entry
+                    .files
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "{{\"file\":{},\"type\":{},\"name\":{}}}",
+                            json_string(&f.file),
+                            json_string(&f.content_type),
+                            json_string(&f.name),
+                        )
+                    })
+                    .collect();
+                format!(",\"files\":[{}]", each.join(","))
+            };
             format!(
-                "{{\"user\":{},\"bot\":{},\"time\":{},\"text\":{}}}",
+                "{{\"user\":{},\"bot\":{},\"time\":{},\"text\":{}{files}}}",
                 json_string(&entry.user),
                 entry.bot,
                 json_string(&entry.time),
@@ -103,6 +159,8 @@ mod tests {
             bot: false,
             time: "1970-01-01T00:00:00Z".to_owned(),
             text: "say \"hi\"\\\nthere".to_owned(),
+            slack_files: Vec::new(),
+            files: Vec::new(),
         };
         assert_eq!(
             to_json(&[entry]),

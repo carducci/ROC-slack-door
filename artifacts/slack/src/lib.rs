@@ -28,7 +28,7 @@ mod sniff;
 mod threads;
 
 pub use catch_up::catch_up;
-pub use conversation::{to_json, utc, Entry};
+pub use conversation::{attach, to_json, utc, Entry, EntryFile};
 pub use files::{FileEntry, Files};
 pub use inbox::{Delivery, Inbox};
 pub use intake::{
@@ -385,7 +385,8 @@ pub fn descriptions() -> Vec<Meta> {
             resource: "urn:slack:channel:{name}:thread:{key}",
             description: "A conversation in the declared Slack channel `name`, named by a key you \
                 choose. Writing to a key with no thread opens one; writing to an open thread \
-                replies in it; reading returns its messages in order, in UTC.",
+                replies in it; reading returns its messages in order, in UTC, \
+                each with the addresses of the files it carries that the channel kept.",
             verbs: vec![
                 ("source", "urn:cap:slack:channel:{name}:read"),
                 ("exists", "urn:cap:slack:channel:{name}:read"),
