@@ -20,7 +20,13 @@ use roc_slack_door::{
     FILE_POST, FILE_READ, READ,
 };
 
-use roc_slack_door::{utc, Delivery};
+use roc_slack_door::{utc, Delivery, POSTABLE};
+
+/// The base64 transreptor. Included, not declared in `main.rs`, so the integration tests that
+/// `#[path]` this file compile it too.
+mod base64 {
+    include!("base64.rs");
+}
 
 /// The threads, shared by every endpoint and the inbox loop.
 pub type Shared<T> = Arc<Mutex<Threads<T>>>;
@@ -530,7 +536,23 @@ impl<T: SlackTransport + Send + 'static> Endpoint for FileEndpoint<T> {
             };
         }
         match read_file(&self.files, &self.objects, name, &id) {
-            Ok((media_type, bytes)) => Ok(Representation::new(ReprType::new(media_type), bytes).cacheable()),
+            Ok((media_type, bytes)) => {
+                let stored = Representation::new(ReprType::new(media_type), bytes).cacheable();
+                let asked = match inv.request.args.get("as") {
+                    Some(ArgRef::Inline(raw)) => String::from_utf8_lossy(raw).trim().to_owned(),
+                    _ => return Ok(stored),
+                };
+                if asked.is_empty() || ReprType::new(asked.to_ascii_lowercase()).canonical() == stored.repr_type.canonical().to_ascii_lowercase() {
+                    return Ok(stored);
+                }
+                // The kernel plans `as=` only for Meta, so a Source drives the transreptor itself.
+                let target = ReprType::new(asked.as_str());
+                let edge = inv
+                    .select_transreptor(&stored.repr_type.canonical(), &target.canonical())
+                    .ok_or_else(|| Error::Endpoint(format!("the file cannot be read as {asked}: no transreptor reaches it")))?;
+                let room = stored.bytes.len().saturating_mul(4).saturating_add(4096);
+                inv.transrept(stored.into(), &edge).await?.collect(room).await
+            }
             Err(FileError::Refused(refusal)) => Err(to_error(ThreadError::Refused(refusal))),
             Err(FileError::State(why)) => Err(Error::Endpoint(format!("the file store: {why}"))),
         }
@@ -541,7 +563,12 @@ impl<T: SlackTransport + Send + 'static> Endpoint for FileEndpoint<T> {
     }
 
     fn describe(&self) -> Description {
-        described("slack-channel-file", "urn:slack:channel:{name}:file:b3:{hex}")
+        // The types it can answer, so the kernel can plan `as=` through a transreptor.
+        POSTABLE
+            .iter()
+            .copied()
+            .chain(["application/octet-stream"])
+            .fold(described("slack-channel-file", "urn:slack:channel:{name}:file:b3:{hex}"), |d, t| d.output(t))
     }
 }
 
@@ -630,7 +657,9 @@ pub fn slack_space<T: SlackTransport + Send + 'static>(
                 },
             );
     }
-    space.bind(
+    space
+        .bind(UriTemplate::parse(base64::NAME).expect("a fixed template"), base64::Base64Endpoint)
+        .bind(
         UriTemplate::parse("urn:slack:channel:{rest}").expect("a fixed template"),
         ChannelEndpoint {
             threads,

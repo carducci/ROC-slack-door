@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ikigai_core::{Capability, Error, Expiry, Iri, Kernel, Representation, Request, Result, Verb};
+use ikigai_core::{ArgRef, Capability, Error, Expiry, Iri, Kernel, Representation, Request, Result, Verb};
 use roc_slack_door::{descriptions, scope, FakeSlack, FileEntry, Files, Objects, Threads};
 
 use crate::serve::kernel;
@@ -36,6 +36,42 @@ fn a_file_is_read_as_its_bytes_with_the_indexed_type_and_cacheable() {
     assert_eq!(got.bytes, PNG);
     assert_eq!(got.repr_type.canonical(), "image/png");
     assert_eq!(got.expiry, Expiry::Never);
+}
+
+#[test]
+fn a_file_asked_for_as_text_x_base64_is_planned_through_the_transreptor() {
+    let (kernel, id) = door_with_file("as");
+    let capability = Capability::scoped([scope("fixme", "file:read")]);
+    let request = Request::new(Verb::Source, Iri::parse(&format!("urn:slack:channel:fixme:file:{id}")).unwrap())
+        .with_arg("as", ArgRef::Inline(b"text/x-base64".to_vec()));
+    let got = futures_executor::block_on(kernel.issue(request, &capability)).unwrap();
+    assert_eq!(got.repr_type.canonical(), "text/x-base64");
+    assert_eq!(got.bytes, b"iVBORw0KGgpieXRlcw==");
+    assert_eq!(got.expiry, Expiry::Never);
+}
+
+#[test]
+fn a_file_asked_for_as_a_type_no_transreptor_reaches_is_refused() {
+    let (kernel, id) = door_with_file("nope");
+    let capability = Capability::scoped([scope("fixme", "file:read")]);
+    let request = Request::new(Verb::Source, Iri::parse(&format!("urn:slack:channel:fixme:file:{id}")).unwrap())
+        .with_arg("as", ArgRef::Inline(b"text/x-nope".to_vec()));
+    let got = futures_executor::block_on(kernel.issue(request, &capability));
+    let why = format!("{:?}", got.expect_err("an unreachable type is refused, not answered as image/png"));
+    assert!(why.contains("text/x-nope"), "{why}");
+}
+
+#[test]
+fn the_base64_transreptor_is_lossless_from_the_binary_types_to_text_x_base64() {
+    let (kernel, _) = door_with_file("meta");
+    let ask = Request::new(Verb::Meta, Iri::parse("urn:slack:transrept:base64").unwrap())
+        .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+    let meta = futures_executor::block_on(kernel.issue(ask, &Capability::root())).unwrap();
+    let meta = String::from_utf8(meta.bytes).unwrap();
+    for from in ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "video/mp4", "application/octet-stream"] {
+        assert!(meta.contains(from), "{from}: {meta}");
+    }
+    assert!(meta.contains("text/x-base64") && !meta.contains("\"lossy\":true"), "{meta}");
 }
 
 #[test]
